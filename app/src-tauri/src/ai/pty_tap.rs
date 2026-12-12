@@ -13,6 +13,18 @@ const MAX_PENDING_TAIL_BYTES: usize = 128;
 const MAX_ECHO_TAIL_BYTES: usize = 220;
 const ECHO_ANCHOR: &str = ";__neko_rc=$?;printf";
 const ECHO_END_TOKEN: &str = "\"$__neko_rc\"";
+/// Tope de retención del eco del lanzador multilínea (el fallback Base64 puede ser largo).
+const MAX_MULTILINE_ECHO_HOLD_BYTES: usize = 1024 * 1024;
+/// Mínimo de caracteres para considerar un prefijo parcial de lanzador (evita retener `.` sueltos).
+const MIN_PARTIAL_HEAD_CHARS: usize = 3;
+
+/// Posición (byte en `compact`) del primer prefijo de lanzador multilínea presente, si existe.
+fn find_multiline_echo_head(compact: &str, nonce: &str) -> Option<usize> {
+    super::multiline_transport::multiline_echo_heads(nonce)
+        .iter()
+        .filter_map(|head| compact.rfind(head.as_str()))
+        .min()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -753,7 +765,10 @@ fn strip_echo_plumbing(text: &str, nonce: &str) -> EchoStripOutcome {
         // Retroceder si venía precedido por cierre de bloque `}` o `> ` (bloque multilínea)
         let mut adjusted_start = orig_start;
         let prefix_slice = &text[..orig_start];
-        if let Some(before_brace) = prefix_slice.strip_suffix('}') {
+        if let Some(head_idx) = find_multiline_echo_head(&compact[..c_start], nonce) {
+            // Transporte multilínea: ocultar también el lanzador (`. '/tmp/.neko_step_…'` o Base64).
+            adjusted_start = byte_map[compact[..head_idx].chars().count()];
+        } else if let Some(before_brace) = prefix_slice.strip_suffix('}') {
             let trimmed_ws = before_brace.trim_end_matches([' ', '>']);
             if trimmed_ws.ends_with('\n') || trimmed_ws.ends_with('\r') {
                 adjusted_start = trimmed_ws.len();
@@ -772,13 +787,43 @@ fn strip_echo_plumbing(text: &str, nonce: &str) -> EchoStripOutcome {
         }
 
         // Ancla detectada pero falta cerrar `"$__neko_rc"` en el siguiente chunk (acotado)
-        if text.len().saturating_sub(adjusted_start) < MAX_ECHO_TAIL_BYTES {
+        let hold_limit = if find_multiline_echo_head(&compact[..c_start], nonce).is_some() {
+            MAX_MULTILINE_ECHO_HOLD_BYTES
+        } else {
+            MAX_ECHO_TAIL_BYTES
+        };
+        if text.len().saturating_sub(adjusted_start) < hold_limit {
             return EchoStripOutcome::HoldTail {
                 emit_now: text[..adjusted_start].to_string(),
                 hold_tail: text[adjusted_start..].to_string(),
             };
         }
         return EchoStripOutcome::NotPresent;
+    }
+
+    // Eco del lanzador multilínea sin ancla todavía (p. ej. Base64 largo): retener desde su inicio
+    if let Some(head_idx) = find_multiline_echo_head(&compact, nonce) {
+        let orig_idx = byte_map[compact[..head_idx].chars().count()];
+        if text.len().saturating_sub(orig_idx) < MAX_MULTILINE_ECHO_HOLD_BYTES {
+            return EchoStripOutcome::HoldTail {
+                emit_now: text[..orig_idx].to_string(),
+                hold_tail: text[orig_idx..].to_string(),
+            };
+        }
+    }
+    // Prefijo parcial de un lanzador multilínea al final del paquete (eco partido entre paquetes TCP)
+    for head in super::multiline_transport::multiline_echo_heads(nonce) {
+        let max_k = (head.len() - 1).min(compact.len());
+        if let Some(k) = (MIN_PARTIAL_HEAD_CHARS..=max_k)
+            .rev()
+            .find(|&k| compact.is_char_boundary(compact.len() - k) && head.starts_with(&compact[compact.len() - k..]))
+        {
+            let orig_idx = byte_map[compact[..compact.len() - k].chars().count()];
+            return EchoStripOutcome::HoldTail {
+                emit_now: text[..orig_idx].to_string(),
+                hold_tail: text[orig_idx..].to_string(),
+            };
+        }
     }
 
     // Buscar prefijo parcial de `;__neko_rc=$?;printf` al final del paquete
@@ -1073,6 +1118,61 @@ mod tests {
         );
         let hint_fish = p_fish.waiting_input_hint.expect("debe detectar error fish");
         assert!(hint_fish.to_lowercase().contains("fish"));
+    }
+
+    #[test]
+    fn oculta_eco_del_lanzador_multilinea_sftp_fragmentado() {
+        use crate::ai::multiline_transport::{build_exec_line, ExecMode};
+        let reg = PtyTapRegistry::new();
+        let nonce = "ml1234567890";
+        reg.arm_sentinel("term-ml", nonce);
+        let line = build_exec_line(nonce, ExecMode::Source);
+        let echo = line.trim_start().trim_end_matches('\n');
+        let (a, b) = echo.split_at(12);
+
+        let p1 = reg.process_chunk("term-ml", &format!("root@vps:~# {a}"));
+        let p2 = reg.process_chunk(
+            "term-ml",
+            &format!("{b}\r\n# [NekoAI] Ejecutando bloque multilínea (58 líneas)\r\n-rw------- 1 root root 2648 /root/CHANGELOG.md\r\n__NEKO_END_{nonce}:0__\r\nroot@vps:~# "),
+        );
+        let visible = format!("{}{}", p1.visible_output, p2.visible_output);
+        assert!(visible.starts_with("root@vps:~# "));
+        assert!(!visible.contains(".neko_step_"), "no debe verse la ruta efímera: {visible}");
+        assert!(!visible.contains("__neko_rc"));
+        assert!(visible.contains("# [NekoAI] Ejecutando bloque multilínea (58 líneas)"));
+        assert!(visible.contains("/root/CHANGELOG.md"));
+        let done = p2.sentinel_completed.expect("centinela resuelto");
+        assert_eq!(done.exit_code, 0);
+    }
+
+    #[test]
+    fn oculta_eco_largo_del_fallback_base64_en_varios_paquetes() {
+        use crate::ai::multiline_transport::{build_base64_fallback_line, build_staged_script, ExecMode};
+        let reg = PtyTapRegistry::new();
+        let nonce = "fb1234567890";
+        reg.arm_sentinel("term-fb", nonce);
+        let script = (0..120).map(|i| format!("echo linea-{i}")).collect::<Vec<_>>().join("\n");
+        let line = build_base64_fallback_line(&build_staged_script(&script, nonce), nonce, ExecMode::Source);
+        let echo = line.trim_start().trim_end_matches('\n').to_string();
+
+        let mut visible = String::new();
+        let mut stream = format!("root@vps:~# {echo}\r\n# [NekoAI] Ejecutando bloque multilínea (120 líneas)\r\nlinea-0\r\n__NEKO_END_{nonce}:0__\r\nroot@vps:~# ");
+        let mut completed = None;
+        while !stream.is_empty() {
+            let cut = floor_char_boundary(&stream, 300.min(stream.len()));
+            let cut = if cut == 0 { stream.len() } else { cut };
+            let rest = stream.split_off(cut);
+            let res = reg.process_chunk("term-fb", &stream);
+            visible.push_str(&res.visible_output);
+            if res.sentinel_completed.is_some() {
+                completed = res.sentinel_completed;
+            }
+            stream = rest;
+        }
+        assert!(!visible.contains("base64"), "no debe verse el Base64: {visible}");
+        assert!(!visible.contains("umask"));
+        assert!(visible.contains("# [NekoAI] Ejecutando bloque multilínea (120 líneas)"));
+        assert_eq!(completed.expect("centinela resuelto").exit_code, 0);
     }
 
     #[test]

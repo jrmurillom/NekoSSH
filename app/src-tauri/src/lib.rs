@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::Read;
 use ssh2::Session;
 
 mod path_util;
@@ -22,6 +22,8 @@ pub mod notes;
 pub mod ssh_negotiation;
 pub mod upload_scan;
 pub mod p2p_transfer;
+pub mod pty_write_policy;
+pub mod pty_writer;
 pub mod ai;
 mod external_edit;
 
@@ -48,7 +50,11 @@ pub struct LiveSsh {
     pub channel: ssh2::Channel,
 }
 
-pub struct SshConnections(pub Arc<Mutex<HashMap<String, Arc<Mutex<LiveSsh>>>>>);
+/// `.0`: Sessions vivas por `terminal_id`. `.1`: escritores PTY serializados por sesión.
+pub struct SshConnections(
+    pub Arc<Mutex<HashMap<String, Arc<Mutex<LiveSsh>>>>>,
+    pub pty_writer::PtyWriterRegistry,
+);
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct SftpDirEntry {
@@ -844,6 +850,7 @@ async fn start_ssh_session(
     state: tauri::State<'_, SshConnections>,
 ) -> Result<(), String> {
     let state_clone = state.0.clone();
+    let writers = state.1.clone();
     let term_id_clone = terminal_id.clone();
     let app_handle = app.clone();
     let keepalive_secs = keepalive.unwrap_or(60);
@@ -854,6 +861,7 @@ async fn start_ssh_session(
 
         let run_result = move || -> Result<(), String> {
             // Cerrar sesión previa de este terminal_id (reconexión limpia).
+            writers.remove(&term_id_clone);
             {
                 let mut conns = state_clone.lock().unwrap();
                 remove_and_shutdown_ssh(&mut conns, &term_id_clone);
@@ -898,6 +906,13 @@ async fn start_ssh_session(
                 let mut conns = state_clone.lock().unwrap();
                 conns.insert(term_id_clone.clone(), live.clone());
             }
+            writers.insert(
+                &term_id_clone,
+                pty_writer::PtyWriter::spawn(
+                    Arc::new(pty_writer::LiveSshSink::new(live.clone())),
+                    pty_write_policy::PtyWritePolicy::default(),
+                ),
+            );
 
             let _ = app_handle.emit(
                 "ssh-connected",
@@ -910,6 +925,7 @@ async fn start_ssh_session(
             let app_handle_read = app_handle.clone();
             let term_id_read = term_id_clone.clone();
             let state_read = state_clone.clone();
+            let writers_read = writers.clone();
 
             std::thread::spawn(move || {
                 let mut buf = [0; 4096];
@@ -970,6 +986,7 @@ async fn start_ssh_session(
                 };
 
                 if still_tracked {
+                    writers_read.remove(&term_id_read);
                     let in_flight_sentinel = app_handle_read
                         .try_state::<ai::PtyTapRegistry>()
                         .and_then(|pty_taps| pty_taps.take_sentinel(&term_id_read));
@@ -1064,6 +1081,12 @@ pub(crate) fn emit_filtered_ssh_stdout(app: &AppHandle, terminal_id: &str, raw_o
             );
         }
         let had_completion = res.sentinel_completed.is_some();
+        if had_completion {
+            // El script efímero (si lo hubo) ya se autoeliminó: no queda limpieza pendiente.
+            if let Some(staged) = app.try_state::<ai::multiline_transport::StagedScriptRegistry>() {
+                let _ = staged.take(terminal_id);
+            }
+        }
         if let Some(mut done) = res.sentinel_completed {
             done.captured_output = ai::SecretRedactor::redact(&done.captured_output);
             if let Some(harness) = app.try_state::<ai::HarnessRegistry>() {
@@ -1096,55 +1119,40 @@ pub(crate) fn emit_filtered_ssh_stdout(app: &AppHandle, terminal_id: &str, raw_o
     }
 }
 
-pub(crate) fn write_ssh_raw(
+/// Escribe en el PTY de `terminal_id` a través de su escritor serializado (orden FIFO).
+/// La espera ocurre en un hilo bloqueante: nunca ocupa los workers async de Tauri.
+pub(crate) async fn write_ssh_raw(
     state: &SshConnections,
     terminal_id: &str,
     data: &str,
 ) -> Result<(), String> {
-    let live_arc = {
-        let connections = state.0.lock().unwrap();
-        connections.get(terminal_id).cloned()
-    };
-    let Some(live_arc) = live_arc else {
-        return Err("No hay sesión SSH activa para esta terminal".to_string());
-    };
+    let writer = state
+        .1
+        .get(terminal_id)
+        .ok_or_else(|| "No hay sesión SSH activa para esta terminal".to_string())?;
+    let rx = writer.enqueue(data.to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        rx.recv()
+            .unwrap_or_else(|_| Err(pty_writer::PTY_WRITER_CLOSED_ERROR.to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 
-    let bytes = data.as_bytes();
-    let mut written = 0;
-    let mut attempts = 0;
-    while written < bytes.len() {
-        let write_res = {
-            let mut live = live_arc.lock().unwrap();
-            live.channel.write(&bytes[written..])
-        };
-        match write_res {
-            Ok(n) => {
-                written += n;
-                attempts = 0;
-            }
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    attempts += 1;
-                    if attempts > 200 {
-                        return Err("Timeout escribiendo al PTY (WouldBlock)".to_string());
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                } else {
-                    return Err(e.to_string());
-                }
-            }
-        }
-    }
-    // Evidencia (smoke_isolate_burst): flush en CADA tecla con lector PTY concurrente
-    // provoca "transport read" en libssh2/WinCNG. Solo flush en pegados (pastes) de bloques grandes (> 1 byte).
-    // Ignoramos secuencias de control que inicien con ESC (ASCII 27 / \x1b) y teclas individuales como Enter o borrar.
-    let is_escape_seq = bytes.first() == Some(&27);
-    let should_flush = bytes.len() > 1 && !is_escape_seq;
-    if should_flush {
-        let mut live = live_arc.lock().unwrap();
-        let _ = live.channel.flush();
-    }
-    Ok(())
+/// Escritura urgente fuera de la cola (p. ej. `Ctrl+C`), con presupuesto de espera corto.
+pub(crate) async fn write_ssh_urgent(
+    state: &SshConnections,
+    terminal_id: &str,
+    data: &str,
+) -> Result<(), String> {
+    let writer = state
+        .1
+        .get(terminal_id)
+        .ok_or_else(|| "No hay sesión SSH activa para esta terminal".to_string())?;
+    let payload = data.to_string();
+    tauri::async_runtime::spawn_blocking(move || writer.write_urgent_blocking(&payload))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1160,7 +1168,7 @@ async fn write_ssh_input(
     if !exists {
         return Ok(());
     }
-    write_ssh_raw(&state, &terminal_id, &data)
+    write_ssh_raw(&state, &terminal_id, &data).await
 }
 
 #[tauri::command]
@@ -1177,11 +1185,14 @@ async fn resize_ssh_pty(
     let Some(live_arc) = live_arc else {
         return Ok(());
     };
-    let mut live = live_arc.lock().unwrap();
-    live.channel
-        .request_pty_size(cols, rows, None, None)
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut live = live_arc.lock().unwrap_or_else(|e| e.into_inner());
+        live.channel
+            .request_pty_size(cols, rows, None, None)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1203,8 +1214,19 @@ async fn close_ssh_session(
     harness.remove(&terminal_id);
     transfers.cancel_for_terminal(&terminal_id);
     disconnect_edit_sessions_for_terminal(&app, &terminal_id, &edits, &watchers, true);
-    let mut connections = state.0.lock().unwrap();
-    remove_and_shutdown_ssh(&mut connections, &terminal_id);
+    state.1.remove(&terminal_id);
+    // Sacar la Session del mapa sin retener el lock global durante la espera acotada.
+    let taken = {
+        let mut connections = state.0.lock().unwrap();
+        connections.remove(&terminal_id)
+    };
+    if let Some(live_arc) = taken {
+        tauri::async_runtime::spawn_blocking(move || {
+            shutdown_live_ssh_bounded(&live_arc);
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -1223,13 +1245,17 @@ async fn get_remote_sys_info(
     };
 
     let cmd = "cat /proc/stat && free -b && df -B1 / && cat /proc/uptime && cat /proc/net/dev && (ps -eo %cpu,%mem,comm --sort=-%cpu | head -n 4 || true)";
-    let outcome = external_edit::exec_remote_command_blocking(
-        &app,
-        &terminal_id,
-        &live_arc,
-        cmd,
-        std::time::Duration::from_secs(3),
-    )?;
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        external_edit::exec_remote_command_blocking(
+            &app,
+            &terminal_id,
+            &live_arc,
+            cmd,
+            std::time::Duration::from_secs(3),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     if outcome.exit_code != 0 {
         return Err(format!("Command exited with error code {}: {}", outcome.exit_code, outcome.stderr));
@@ -1246,6 +1272,44 @@ fn shutdown_live_ssh(live: &mut LiveSsh) {
         .disconnect(None, "NekoSSH session closed", None);
 }
 
+const SHUTDOWN_LOCK_ATTEMPTS: u32 = 50;
+const SHUTDOWN_LOCK_RETRY_MS: u64 = 10;
+
+/// Ejecuta `f` sobre el valor protegido si el mutex se libera dentro de la espera acotada.
+/// Nunca bloquea indefinidamente: si no se obtiene, devuelve `false` y se descarta.
+fn with_bounded_lock<T>(
+    arc: &Arc<Mutex<T>>,
+    attempts: u32,
+    retry: std::time::Duration,
+    f: impl FnOnce(&mut T),
+) -> bool {
+    for _ in 0..attempts {
+        match arc.try_lock() {
+            Ok(mut guard) => {
+                f(&mut guard);
+                return true;
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                f(&mut poisoned.into_inner());
+                return true;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(retry),
+        }
+    }
+    false
+}
+
+/// Apaga una Session con espera acotada (~500 ms). Si el mutex sigue retenido por una
+/// operación degradada, se descarta sin bloquear: el lector PTY sale al no hallarla en el mapa.
+fn shutdown_live_ssh_bounded(live_arc: &Arc<Mutex<LiveSsh>>) {
+    let _ = with_bounded_lock(
+        live_arc,
+        SHUTDOWN_LOCK_ATTEMPTS,
+        std::time::Duration::from_millis(SHUTDOWN_LOCK_RETRY_MS),
+        shutdown_live_ssh,
+    );
+}
+
 /// Quita `terminal_id` del mapa y apaga la Session. Idempotente si no existe.
 /// Devuelve `true` si había una sesión viva.
 fn remove_and_shutdown_ssh(
@@ -1255,20 +1319,7 @@ fn remove_and_shutdown_ssh(
     let Some(live_arc) = connections.remove(terminal_id) else {
         return false;
     };
-    // Evitar deadlock si el hilo PTY sostiene el mutex: try_lock + breve espera.
-    for _ in 0..50 {
-        match live_arc.try_lock() {
-            Ok(mut live) => {
-                shutdown_live_ssh(&mut live);
-                return true;
-            }
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
-        }
-    }
-    // Último intento bloqueante (el reader debería haber soltado al ver remove del mapa).
-    if let Ok(mut live) = live_arc.lock() {
-        shutdown_live_ssh(&mut live);
-    }
+    shutdown_live_ssh_bounded(&live_arc);
     true
 }
 
@@ -1433,30 +1484,17 @@ async fn ssh_cd(
 ) -> Result<String, String> {
     let quoted = shell_quote(&path);
     let cmd = format!("cd {}\r", quoted);
-    // Escribir cd en el PTY. Devolvemos `path` (el cwd del shell interactivo
-    // no se obtiene con un exec "pwd" aparte: ese canal no comparte el cwd del PTY).
-    {
-        let live_arc = {
-            let connections = state.0.lock().unwrap();
-            connections.get(&terminal_id).cloned()
-        };
-        let Some(live_arc) = live_arc else {
-            return Err("No hay sesión SSH para esta terminal".to_string());
-        };
-        let mut live = live_arc.lock().unwrap();
-        let bytes = cmd.as_bytes();
-        let mut written = 0;
-        while written < bytes.len() {
-            match live.channel.write(&bytes[written..]) {
-                Ok(n) => written += n,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(e) => return Err(e.to_string()),
+    // Escribir cd en el PTY vía el escritor serializado. Devolvemos `path` (el cwd del shell
+    // interactivo no se obtiene con un exec "pwd" aparte: ese canal no comparte el cwd del PTY).
+    write_ssh_raw(&state, &terminal_id, &cmd)
+        .await
+        .map_err(|e| {
+            if e.contains("No hay sesión SSH activa") {
+                "No hay sesión SSH para esta terminal".to_string()
+            } else {
+                e
             }
-        }
-        let _ = live.channel.flush();
-    }
+        })?;
     Ok(path)
 }
 
@@ -1585,7 +1623,10 @@ pub fn run() {
     let (edit_sessions, edit_watchers) = manage_edit_state();
 
     let app = tauri::Builder::default()
-        .manage(SshConnections(Arc::new(Mutex::new(HashMap::new()))))
+        .manage(SshConnections(
+            Arc::new(Mutex::new(HashMap::new())),
+            pty_writer::PtyWriterRegistry::new(),
+        ))
         .manage(ActiveTransferRegistry::new())
         .manage(edit_sessions)
         .manage(edit_watchers)
@@ -1595,6 +1636,7 @@ pub fn run() {
         .manage(ai::ActiveShellsCatalog::new())
         .manage(ai::AiUiFeedRegistry::new())
         .manage(ai::AiSelectionQueue::new())
+        .manage(ai::multiline_transport::StagedScriptRegistry::new())
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {
                 let app_handle = window.app_handle();
@@ -1741,6 +1783,8 @@ pub fn run() {
                     transfers.cancel_all_and_cleanup_local_parts();
                 }
                 if let Some(state) = app_handle.try_state::<SshConnections>() {
+                    // Cierre no bloqueante de escritores: libera trabajos pendientes con error.
+                    state.1.close_all();
                     let ids: Vec<String> = {
                         let conns = state.0.lock().unwrap();
                         conns.keys().cloned().collect()
@@ -2002,5 +2046,30 @@ mod tests {
         assert!(map.is_empty());
         // Segunda llamada sigue siendo no-op
         assert!(!remove_and_shutdown_ssh(&mut map, "term-missing"));
+    }
+
+    #[test]
+    fn espera_acotada_no_bloquea_con_mutex_retenido_por_otro_hilo() {
+        let arc = Arc::new(Mutex::new(0u32));
+        let holder = arc.clone();
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let (tx_release, rx_release) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _guard = holder.lock().unwrap();
+            tx_locked.send(()).unwrap();
+            let _ = rx_release.recv();
+        });
+        rx_locked.recv().unwrap();
+
+        let started = std::time::Instant::now();
+        let applied = with_bounded_lock(&arc, 20, std::time::Duration::from_millis(10), |v| *v += 1);
+        let elapsed = started.elapsed();
+        assert!(!applied);
+        assert!(elapsed < std::time::Duration::from_millis(600), "tardó {:?}", elapsed);
+
+        tx_release.send(()).unwrap();
+        handle.join().unwrap();
+        assert!(with_bounded_lock(&arc, 20, std::time::Duration::from_millis(1), |v| *v += 1));
+        assert_eq!(*arc.lock().unwrap(), 1);
     }
 }

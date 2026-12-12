@@ -180,9 +180,9 @@ impl CommandRiskGuard {
     }
 }
 
-struct CommandSegment {
-    text: String,
-    preceded_by_pipe: bool,
+pub(crate) struct CommandSegment {
+    pub(crate) text: String,
+    pub(crate) preceded_by_pipe: bool,
 }
 
 fn max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
@@ -199,7 +199,7 @@ fn max_risk(a: RiskLevel, b: RiskLevel) -> RiskLevel {
     }
 }
 
-fn split_command_segments(command: &str) -> Vec<CommandSegment> {
+pub(crate) fn split_command_segments(command: &str) -> Vec<CommandSegment> {
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -283,12 +283,12 @@ fn split_command_segments(command: &str) -> Vec<CommandSegment> {
 
 /// Tokeniza un segmento en argumentos conservando el conocimiento de si estaba entrecomillado.
 #[derive(Debug, Clone)]
-struct ShellToken {
-    value: String,
-    was_quoted: bool,
+pub(crate) struct ShellToken {
+    pub(crate) value: String,
+    pub(crate) was_quoted: bool,
 }
 
-fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
+pub(crate) fn tokenize_shell_segment(segment: &str) -> Vec<ShellToken> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;

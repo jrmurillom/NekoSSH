@@ -572,7 +572,7 @@ pub async fn insert_ai_command_to_pty_cmd(
     ssh_state: State<'_, crate::SshConnections>,
 ) -> Result<(), String> {
     let cleaned = normalize_command_for_passive_insert(&command)?;
-    crate::write_ssh_raw(&ssh_state, &terminal_id, &cleaned)
+    crate::write_ssh_raw(&ssh_state, &terminal_id, &cleaned).await
 }
 
 /// Envía una selección de terminal hacia `#copilot-prompt-input` de `neko-ai` incluso con `Escucha OFF`.
@@ -607,6 +607,7 @@ pub async fn take_pending_ai_selection_cmd(
 /// No rechaza por listas blancas: envuelve con centinela POSIX inmune a eco TTY e inyecta en el PTY.
 #[tauri::command]
 pub async fn execute_ai_command_cmd(
+    app: AppHandle,
     terminal_id: String,
     command: String,
     purpose: Option<String>,
@@ -618,7 +619,6 @@ pub async fn execute_ai_command_cmd(
         return Err("El comando a ejecutar no puede estar vacío.".to_string());
     }
     let nonce = generate_sentinel_nonce();
-    let wrapped = wrap_command_with_sentinel(trimmed, &nonce);
 
     pty_taps.try_arm_sentinel(
         &terminal_id,
@@ -629,11 +629,40 @@ pub async fn execute_ai_command_cmd(
         },
     )?;
 
-    if let Err(e) = crate::write_ssh_raw(&ssh_state, &terminal_id, &wrapped) {
-        pty_taps.clear_sentinel(&terminal_id);
+    dispatch_armed_command(&app, &ssh_state, &pty_taps, &terminal_id, trimmed, &nonce).await?;
+    Ok(nonce)
+}
+
+/// Elige el transporte determinista (plano o multilínea) y escribe en el PTY con el centinela
+/// ya armado. Ante cualquier error desarma el centinela para no bloquear al agente.
+async fn dispatch_armed_command(
+    app: &AppHandle,
+    ssh_state: &crate::SshConnections,
+    pty_taps: &PtyTapRegistry,
+    terminal_id: &str,
+    command: &str,
+    nonce: &str,
+) -> Result<(), String> {
+    let line = match super::multiline_transport::prepare_dispatch_line(
+        app,
+        ssh_state,
+        terminal_id,
+        command,
+        nonce,
+    )
+    .await
+    {
+        Ok(line) => line,
+        Err(e) => {
+            pty_taps.clear_sentinel(terminal_id);
+            return Err(e);
+        }
+    };
+    if let Err(e) = crate::write_ssh_raw(ssh_state, terminal_id, &line).await {
+        pty_taps.clear_sentinel(terminal_id);
         return Err(e);
     }
-    Ok(nonce)
+    Ok(())
 }
 
 #[tauri::command]
@@ -705,12 +734,13 @@ pub async fn get_pty_context_snapshot_cmd(
 
 #[tauri::command]
 pub async fn execute_ai_readonly_step_cmd(
+    app: AppHandle,
     terminal_id: String,
     command: String,
     ssh_state: State<'_, crate::SshConnections>,
     pty_taps: State<'_, PtyTapRegistry>,
 ) -> Result<String, String> {
-    let (nonce, wrapped) = validate_and_prepare_readonly_command(&command)?;
+    let (nonce, _plain_wrapped) = validate_and_prepare_readonly_command(&command)?;
 
     pty_taps.try_arm_sentinel(
         &terminal_id,
@@ -719,15 +749,13 @@ pub async fn execute_ai_readonly_step_cmd(
             command: command.trim().to_string(),
         },
     )?;
-    if let Err(e) = crate::write_ssh_raw(&ssh_state, &terminal_id, &wrapped) {
-        pty_taps.clear_sentinel(&terminal_id);
-        return Err(e);
-    }
+    dispatch_armed_command(&app, &ssh_state, &pty_taps, &terminal_id, command.trim(), &nonce).await?;
     Ok(nonce)
 }
 
 #[tauri::command]
 pub async fn execute_ai_plan_step_cmd(
+    app: AppHandle,
     terminal_id: String,
     edited_command: Option<String>,
     state: State<'_, HarnessRegistry>,
@@ -741,7 +769,7 @@ pub async fn execute_ai_plan_step_cmd(
         );
     }
 
-    let (step_index, final_cmd, nonce, wrapped, phase) =
+    let (step_index, final_cmd, nonce, _plain_wrapped, phase) =
         state.with_or_create(&terminal_id, ExecutionMode::Strict, |fsm| {
             prepare_plan_step_dispatch(fsm, edited_command)
         })?;
@@ -755,10 +783,7 @@ pub async fn execute_ai_plan_step_cmd(
         },
     )?;
 
-    if let Err(e) = crate::write_ssh_raw(&ssh_state, &terminal_id, &wrapped) {
-        pty_taps.clear_sentinel(&terminal_id);
-        return Err(e);
-    }
+    dispatch_armed_command(&app, &ssh_state, &pty_taps, &terminal_id, &final_cmd, &nonce).await?;
 
     Ok(PlanStepDispatchDto {
         nonce,
@@ -768,18 +793,30 @@ pub async fn execute_ai_plan_step_cmd(
     })
 }
 
+/// Desarma el centinela en vuelo y aplica el freno de FSM antes de tocar el PTY.
+/// Debe ejecutarse siempre, aunque la escritura posterior de `\x03` falle o expire.
+pub fn disarm_sentinel_and_halt(
+    pty_taps: &PtyTapRegistry,
+    harness: &HarnessRegistry,
+    terminal_id: &str,
+) -> HarnessPhase {
+    let taken = pty_taps.take_sentinel(terminal_id);
+    harness.with_or_create(terminal_id, ExecutionMode::Strict, |fsm| {
+        apply_manual_interrupt_to_fsm(fsm, taken)
+    })
+}
+
 #[tauri::command]
 pub async fn interrupt_ai_pty_step_cmd(
+    app: AppHandle,
     terminal_id: String,
     state: State<'_, HarnessRegistry>,
     ssh_state: State<'_, crate::SshConnections>,
     pty_taps: State<'_, PtyTapRegistry>,
 ) -> Result<HarnessPhase, String> {
-    let write_res = crate::write_ssh_raw(&ssh_state, &terminal_id, "\x03");
-    let taken = pty_taps.take_sentinel(&terminal_id);
-    let phase = state.with_or_create(&terminal_id, ExecutionMode::Strict, |fsm| {
-        apply_manual_interrupt_to_fsm(fsm, taken)
-    });
+    let phase = disarm_sentinel_and_halt(&pty_taps, &state, &terminal_id);
+    let write_res = crate::write_ssh_urgent(&ssh_state, &terminal_id, "\x03").await;
+    super::multiline_transport::cleanup_staged_script_best_effort(&app, &ssh_state, &terminal_id);
     if let Err(e) = write_res {
         return Err(format!("No se pudo enviar Ctrl+C al PTY: {}", e));
     }
@@ -801,6 +838,7 @@ pub async fn retry_halted_step_cmd(
 
 #[tauri::command]
 pub async fn execute_ai_rollback_step_cmd(
+    app: AppHandle,
     terminal_id: String,
     step_index: usize,
     custom_rollback_cmd: Option<String>,
@@ -815,7 +853,7 @@ pub async fn execute_ai_rollback_step_cmd(
         );
     }
 
-    let (effective_cmd, nonce, wrapped, phase) =
+    let (effective_cmd, nonce, _plain_wrapped, phase) =
         state.with_or_create(&terminal_id, ExecutionMode::Strict, |fsm| {
             prepare_rollback_step_dispatch(fsm, step_index, custom_rollback_cmd.as_deref())
         })?;
@@ -829,10 +867,7 @@ pub async fn execute_ai_rollback_step_cmd(
         },
     )?;
 
-    if let Err(e) = crate::write_ssh_raw(&ssh_state, &terminal_id, &wrapped) {
-        pty_taps.clear_sentinel(&terminal_id);
-        return Err(e);
-    }
+    dispatch_armed_command(&app, &ssh_state, &pty_taps, &terminal_id, &effective_cmd, &nonce).await?;
 
     Ok(PlanStepDispatchDto {
         nonce,
@@ -1213,6 +1248,50 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn interrupcion_desarma_centinela_y_frena_fsm_sin_depender_del_pty() {
+        let pty_taps = PtyTapRegistry::new();
+        let harness = HarnessRegistry::new();
+        harness.with_or_create("t-int", ExecutionMode::Strict, |fsm| {
+            fsm.start_recon("Changelog").unwrap();
+            fsm.advance_to_plan(vec![AgentTaskProposal::new(
+                1,
+                "Crear changelog",
+                "Bitácora",
+                "cat <<'EOF' > /root/CHANGELOG.md\nx\nEOF",
+                RiskLevel::ConfigChange,
+                "ls -l /root",
+                "rm -f /root/CHANGELOG.md",
+            )])
+            .unwrap();
+            fsm.approve_plan_and_start_execution().unwrap();
+        });
+        pty_taps
+            .try_arm_sentinel(
+                "t-int",
+                "n-int",
+                SentinelPurpose::PlanStep {
+                    step_index: 0,
+                    command: "cat <<'EOF' > /root/CHANGELOG.md".to_string(),
+                },
+            )
+            .unwrap();
+
+        // Sin sesión SSH ni escritor: el desarme no toca el PTY y siempre se completa.
+        let phase = disarm_sentinel_and_halt(&pty_taps, &harness, "t-int");
+        assert!(!pty_taps.has_active_sentinel("t-int"));
+        match phase {
+            HarnessPhase::HaltedOnError { exit_code, step_index, .. } => {
+                assert_eq!(exit_code, 130);
+                assert_eq!(step_index, 0);
+            }
+            other => panic!("Esperaba HaltedOnError 130, llegó {:?}", other),
+        }
+        // Idempotente: una segunda interrupción no falla ni re-arma nada.
+        let _ = disarm_sentinel_and_halt(&pty_taps, &harness, "t-int");
+        assert!(!pty_taps.has_active_sentinel("t-int"));
     }
 
     #[test]

@@ -709,7 +709,7 @@ pub fn sftp_upload_file_blocking_with_progress(
 }
 
 /// Best-effort unlink remoto (cleanup de temp elevado).
-fn sftp_unlink_best_effort(
+pub(crate) fn sftp_unlink_best_effort(
     app: &AppHandle,
     terminal_id: &str,
     live_arc: &Arc<Mutex<LiveSsh>>,
@@ -1806,13 +1806,17 @@ fi"#,
         offset, limit
     );
 
-    let outcome = exec_remote_command_blocking(
-        &app,
-        &terminal_id,
-        &live_arc,
-        &script,
-        std::time::Duration::from_secs(10),
-    )?;
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        exec_remote_command_blocking(
+            &app,
+            &terminal_id,
+            &live_arc,
+            &script,
+            std::time::Duration::from_secs(10),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     if outcome.exit_code != 0 {
         return Err(outcome.stderr);

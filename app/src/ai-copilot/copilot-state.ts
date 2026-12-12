@@ -288,6 +288,23 @@ export function sanitizeEditedCommand(raw: string): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+/** Espejo visual de la regla determinista del backend (`classify_transport`); la autoridad es Rust. */
+export const MULTILINE_BYTES_THRESHOLD = 512;
+
+export interface TransportBadgeInfo {
+  multiline: boolean;
+  lines: number;
+}
+
+/** Calcula si un comando viajará por transporte multilínea y cuántas líneas tiene (solo para el badge). */
+export function classifyTransportForBadge(command: string): TransportBadgeInfo {
+  const normalized = command.trim().replace(/;+$/, "").trim();
+  const bytes = new TextEncoder().encode(normalized).length;
+  const multiline = normalized.includes("\n") || bytes >= MULTILINE_BYTES_THRESHOLD;
+  const lines = Math.max(1, normalized.split("\n").length);
+  return { multiline, lines };
+}
+
 /** Formatea etiqueta legible y autoexplicativa en español para los 4 niveles de riesgo. */
 export function formatRiskLabel(risk: RiskLevel): {
   text: string;

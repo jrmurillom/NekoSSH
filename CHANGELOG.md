@@ -6,6 +6,30 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-12
+
+### Added
+
+- **Transporte determinista de bloques multilínea en `NekoAI` (`ai-multiline-transport`):**
+  - Clasificación pura en Rust (`ai/multiline_transport.rs`): comandos de una línea `< 512 B` viajan planos por el PTY; bloques multilínea o `>= 512 B` se suben por SFTP en la misma sesión a `/tmp/.neko_step_<nonce>.sh` (`0600`, creación exclusiva y autoeliminación inmediata) y se ejecutan en una sola línea en el shell vivo.
+  - Selección léxica segura entre *source* (`.`, conservando `cwd` y variables) y subshell (`"${BASH:-sh}"`) cuando el script contiene `exit`, `exec` o `set -e` fuera de comillas y heredocs.
+  - Fallback automático a Base64 de una sola línea dosificada si el servidor no dispone de subsistema SFTP.
+  - Traza limpia en terminal (`# [NekoAI] Ejecutando bloque multilínea (N líneas)`) ocultando el eco interno, y badge espejo `Bloque multilínea seguro · N líneas` en la tarjeta HITL de `neko-ai`.
+
+### Fixed
+
+- **Motor de escritura PTY anti-deadlock (`ssh-terminal`):**
+  - Nuevo escritor serializado por sesión (`PtyWriter` + `PtyWriterRegistry`) con cola FIFO, fragmentación en bloques de `1024 B` liberando el mutex entre fragmentos y presupuesto acotado (`Ok(0)` y `WouldBlock` tratados por igual con timeout de ~2 s), eliminando el spinlock infinito que agotaba el runtime y congelaba la app.
+  - Aislamiento de I/O SSH bloqueante (`write_ssh_input`, `resize_ssh_pty`, `ssh_cd`, `get_remote_sys_info`, `sftp_read_remote_history_paged`, comandos `execute_ai_*` e `interrupt_ai_pty_step_cmd`) fuera de los workers async de Tokio.
+  - Liberación de sesiones con espera acotada (~500 ms) en `remove_and_shutdown_ssh` y cierre no bloqueante en `RunEvent::ExitRequested` para evitar congelamientos al cerrar pestañas o la aplicación.
+- **Interrupción `Ctrl+C` infalible (`ai-guided-execution`):**
+  - `interrupt_ai_pty_step_cmd` desarma el centinela y transiciona la FSM a `HaltedOnError(130)` antes de enviar `\x03` por carril urgente; la UI de `neko-ai` libera el estado de espera de forma optimista y limpia best-effort el script efímero.
+
+### Changed
+
+- **Sincronización SSOT y OpenSpec:**
+  - Archivado `harden-pty-write-ai-multiline`, actualizadas las especificaciones en `openspec/specs/` (`23/23` válidas) y documentación en `docs/project_scope.md`.
+
 ## [0.1.13] - 2026-11-25
 
 ### Added

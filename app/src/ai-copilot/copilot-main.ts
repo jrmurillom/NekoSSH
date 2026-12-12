@@ -7,6 +7,7 @@ import { renderSafeMarkdown } from "./markdown-lite";
 import {
   buildCommandQuestionText,
   buildEmptyHeroState,
+  classifyTransportForBadge,
   createEmptySessionUiState,
   escapeHtmlText,
   extractReadableStreamPreview,
@@ -426,6 +427,18 @@ function renderActionCard(terminalId: string): HTMLElement | null {
   head.appendChild(riskBadge);
   card.appendChild(head);
 
+  // Badge espejo de la regla determinista del backend (la autoridad es Rust)
+  const transportBadge = document.createElement("span");
+  transportBadge.className = "copilot-stage-pill";
+  transportBadge.style.alignSelf = "flex-start";
+  const refreshTransportBadge = (commandText: string) => {
+    const info = classifyTransportForBadge(commandText);
+    transportBadge.hidden = !info.multiline;
+    transportBadge.textContent = `Bloque multilínea seguro · ${info.lines} ${info.lines === 1 ? "línea" : "líneas"}`;
+  };
+  refreshTransportBadge(action.draftCommand);
+  card.appendChild(transportBadge);
+
   if (action.auditWarning) {
     const alertBox = document.createElement("div");
     alertBox.className = "copilot-audit-alert";
@@ -450,6 +463,7 @@ function renderActionCard(terminalId: string): HTMLElement | null {
         syncSessionUiToBackend(terminalId);
       }
       scheduleLiveRiskAudit(terminalId, editor.value, riskBadge);
+      refreshTransportBadge(editor.value);
     });
     card.appendChild(editor);
   } else {
@@ -1237,13 +1251,7 @@ async function executeRollbackCommand(terminalId: string, rollbackCmd: string) {
 
 async function interruptPtyStep(terminalId: string) {
   const ranCommand = awaitingSentinel?.command ?? "";
-  try {
-    currentPhase = await invoke<HarnessPhase>("interrupt_ai_pty_step_cmd", {
-      terminalId,
-    });
-  } catch (err) {
-    console.error("Error enviando Ctrl+C:", err);
-  }
+  // Liberación optimista: el agente nunca queda secuestrado esperando al backend.
   clearWaitingHintTimer();
   awaitingSentinel = null;
   const sess = getOrCreateSessionUiState(sessionUiByTerminal, terminalId);
@@ -1261,6 +1269,20 @@ async function interruptPtyStep(terminalId: string) {
     exitCode: 130,
     expanded: true,
   });
+  renderToolbar();
+  renderFeed();
+
+  try {
+    currentPhase = await invoke<HarnessPhase>("interrupt_ai_pty_step_cmd", {
+      terminalId,
+    });
+  } catch (err) {
+    pushFeed(terminalId, {
+      kind: "error",
+      title: "No se pudo enviar Ctrl+C a la terminal",
+      body: String(err),
+    });
+  }
   renderToolbar();
   renderFeed();
 }

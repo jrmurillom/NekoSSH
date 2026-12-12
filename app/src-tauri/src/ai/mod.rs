@@ -10,6 +10,7 @@ pub mod driver;
 pub mod drivers;
 pub mod orchestrator;
 pub mod pty_tap;
+pub mod multiline_transport;
 pub mod commands;
 
 pub use fsm::{AgentHarnessFsm, ExecutionMode, HarnessPhase, HarnessTransitionError};
