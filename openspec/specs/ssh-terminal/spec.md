@@ -47,7 +47,7 @@ El sistema SHALL establecer una conexión SSH interactiva en el backend de Rust 
 - **THEN** el backend de libssh2 negocia exitosamente ECDH (`ecdh-sha2-nistp256`) sin arrojar `Session(-5)` y completa la autenticación
 
 ### Requirement: Cierre de conexiones con pestaña y aplicación
-El sistema SHALL liberar de forma ordenada la Session SSH asociada a un `terminal_id` cuando el usuario cierra esa pestaña de terminal, y SHALL liberar todas las Sessions SSH activas cuando se cierra la ventana o se sale de la aplicación. Al intentar cerrar una pestaña con sesión viva (`isConnected === true`), el sistema MUST solicitar confirmación mediante un diálogo de confirmación antes de proceder a la desconexión. Al ejecutar "Cerrar Todo", si existen conexiones vivas, el sistema MUST solicitar confirmación global una sola vez antes de cerrar todas las sesiones.
+El sistema SHALL liberar de forma ordenada la Session SSH asociada a un `terminal_id` cuando el usuario cierra esa pestaña de terminal, y SHALL liberar todas las Sessions SSH activas cuando se cierra la ventana o se sale de la aplicación. Al intentar cerrar una pestaña con sesión viva (`isConnected === true`), el sistema MUST solicitar confirmación mediante un diálogo de confirmación antes de proceder a la desconexión. Al ejecutar "Cerrar Todo", si existen conexiones vivas, el sistema MUST solicitar confirmación global una sola vez antes de cerrar todas las sesiones. La liberación de Sessions MUST completarse con espera acotada: si el mutex de una Session no puede adquirirse dentro del límite, el sistema MUST descartar esa Session sin bloquear el hilo de eventos de ventana ni impedir la salida del proceso.
 
 #### Scenario: Confirmación al cerrar pestaña individual con sesión viva
 - **WHEN** el usuario hace clic en el botón de cerrar (`x`) en una pestaña de terminal que tiene una conexión SSH activa (`isConnected === true`)
@@ -64,6 +64,10 @@ El sistema SHALL liberar de forma ordenada la Session SSH asociada a un `termina
 #### Scenario: Confirmación al cerrar todas las terminales
 - **WHEN** el usuario activa la acción "Cerrar Todo" teniendo una o más terminales activas conectadas
 - **THEN** el sistema presenta un único diálogo de confirmación global antes de cerrar todas las pestañas
+
+#### Scenario: Cerrar la app con una Session colgada
+- **WHEN** el usuario cierra NekoSSH mientras el mutex de una Session está retenido por una operación degradada
+- **THEN** la ventana se cierra dentro del límite de espera acotado sin entrar en estado "No responde"
 
 ### Requirement: Aviso de sesión SSH desconectada
 Cuando la Session SSH asociada a una pestaña de terminal termina de forma no solicitada por el usuario (EOF, error de transporte, cierre remoto), el sistema SHALL mostrar en el viewport de esa terminal un mensaje claro de desconexión e indicar que puede reconectar con **Ctrl+R**. El indicador de estado de la pestaña (dot + texto) SHALL pasar a un estado de desconectado (o error, si el cierre fue por fallo de conexión).
@@ -158,4 +162,23 @@ El sistema SHALL configurar cada instancia del emulador `Terminal` con una capac
 #### Scenario: Límite máximo de buffer fijado en 10,000 líneas
 - **WHEN** la salida continua del shell remoto excede las 10,000 líneas en el buffer
 - **THEN** el emulador xterm.js descarta de forma circular únicamente las líneas que exceden las 10,000 líneas retenidas en el historial previo, garantizando estabilidad y consumo de memoria controlado
+
+### Requirement: Motor de Escritura PTY Libre de Bloqueos
+Toda escritura hacia el canal PTY (tecleo, pegado, inyección de historial, `cd` del explorador y comandos de NekoAI) SHALL pasar por una única ruta de escritura en Rust que: (a) trate una escritura que devuelve 0 bytes igual que `WouldBlock`, con espera y límite de reintentos acotado que termine en error descriptivo; (b) envíe payloads mayores a un umbral en fragmentos acotados, soltando el mutex de la Session entre fragmentos para que el lector PTY drene la salida; y (c) nunca se ejecute sobre los hilos async del runtime de Tauri, sino en hilos bloqueantes dedicados. Lo mismo SHALL aplicar a los comandos IPC que hacen I/O SSH bloqueante (`resize_ssh_pty`, `get_remote_sys_info`, `sftp_read_remote_history_paged`).
+
+#### Scenario: Escritura devuelve cero bytes de forma sostenida
+- **WHEN** el canal SSH devuelve 0 bytes escritos repetidamente
+- **THEN** la escritura termina con un error de timeout acotado, sin bucle infinito, y la UI y demás pestañas siguen respondiendo
+
+#### Scenario: Pegado grande no satura el transporte
+- **WHEN** el operador pega con clic derecho un texto de varios KB en la terminal
+- **THEN** el texto llega completo al shell remoto en fragmentos y la terminal sigue mostrando salida durante el envío
+
+#### Scenario: Una Session degradada no congela la app
+- **WHEN** una escritura a una Session queda esperando por un transporte degradado
+- **THEN** otras pestañas, la ventana `"neko-ai"` y los comandos IPC siguen respondiendo
+
+#### Scenario: Tecleo normal sin regresiones
+- **WHEN** el operador escribe caracteres individuales en una sesión activa
+- **THEN** los caracteres llegan al shell remoto con la misma latencia percibida y la sesión permanece abierta
 

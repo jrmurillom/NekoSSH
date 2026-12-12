@@ -3,6 +3,8 @@ import {
   activeFourPhaseStage,
   buildCommandQuestionText,
   buildEmptyHeroState,
+  classifyTransportForBadge,
+  MULTILINE_BYTES_THRESHOLD,
   createEmptySessionUiState,
   escapeHtmlText,
   extractReadableStreamPreview,
@@ -21,6 +23,27 @@ import {
   type ActiveShellsSnapshot,
   type SessionUiState,
 } from "./copilot-state";
+
+describe("copilot-state: badge de transporte multilínea (espejo de classify_transport)", () => {
+  it("una línea corta viaja plana", () => {
+    expect(classifyTransportForBadge("docker compose ps")).toEqual({ multiline: false, lines: 1 });
+    expect(classifyTransportForBadge("  ls -la ;;  ").multiline).toBe(false);
+  });
+
+  it("un heredoc multilínea viaja por transporte multilínea y cuenta sus líneas", () => {
+    const cmd = "cat <<'EOF' > /root/CHANGELOG.md\nhola\nEOF";
+    expect(classifyTransportForBadge(cmd)).toEqual({ multiline: true, lines: 3 });
+  });
+
+  it("una sola línea de 512 bytes o más viaja por transporte multilínea", () => {
+    expect(classifyTransportForBadge(`echo ${"x".repeat(MULTILINE_BYTES_THRESHOLD)}`).multiline).toBe(true);
+    expect(classifyTransportForBadge(`${"y".repeat(MULTILINE_BYTES_THRESHOLD - 1)} ;`).multiline).toBe(false);
+  });
+
+  it("mide bytes UTF-8, no caracteres", () => {
+    expect(classifyTransportForBadge("ñ".repeat(256)).multiline).toBe(true);
+  });
+});
 
 describe("copilot-state: resolución de shell y Pin", () => {
   const snapshot: ActiveShellsSnapshot = {
