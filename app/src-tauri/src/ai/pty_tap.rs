@@ -761,13 +761,17 @@ fn strip_echo_plumbing(text: &str, nonce: &str) -> EchoStripOutcome {
     }
 
     if let Some(c_start) = compact.find(ECHO_ANCHOR) {
-        let orig_start = byte_map[c_start];
+        let Some(orig_start) = compact_byte_to_orig_byte(&compact, &byte_map, c_start) else {
+            return EchoStripOutcome::NotPresent;
+        };
         // Retroceder si venía precedido por cierre de bloque `}` o `> ` (bloque multilínea)
         let mut adjusted_start = orig_start;
         let prefix_slice = &text[..orig_start];
         if let Some(head_idx) = find_multiline_echo_head(&compact[..c_start], nonce) {
-            // Transporte multilínea: ocultar también el lanzador (`. '/tmp/.neko_step_…'` o Base64).
-            adjusted_start = byte_map[compact[..head_idx].chars().count()];
+            if let Some(head_orig) = compact_byte_to_orig_byte(&compact, &byte_map, head_idx) {
+                // Transporte multilínea: ocultar también el lanzador (`. '/tmp/.neko_step_…'` o Base64).
+                adjusted_start = head_orig;
+            }
         } else if let Some(before_brace) = prefix_slice.strip_suffix('}') {
             let trimmed_ws = before_brace.trim_end_matches([' ', '>']);
             if trimmed_ws.ends_with('\n') || trimmed_ws.ends_with('\r') {
@@ -780,9 +784,15 @@ fn strip_echo_plumbing(text: &str, nonce: &str) -> EchoStripOutcome {
             let span_compact = &after_anchor[..rel_end + ECHO_END_TOKEN.len()];
             if span_compact.contains(nonce) {
                 let last_compact_idx = c_start + rel_end + ECHO_END_TOKEN.len() - 1;
-                let orig_end = byte_map[last_compact_idx] + 1;
-                let cleaned = format!("{}{}", &text[..adjusted_start], &text[orig_end..]);
-                return EchoStripOutcome::Stripped(cleaned);
+                if let Some(orig_last) = compact_byte_to_orig_byte(&compact, &byte_map, last_compact_idx) {
+                    let last_len = compact[last_compact_idx..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+                    let orig_end = orig_last + last_len;
+                    let cleaned = format!("{}{}", &text[..adjusted_start], &text[orig_end..]);
+                    return EchoStripOutcome::Stripped(cleaned);
+                }
             }
         }
 
@@ -803,12 +813,13 @@ fn strip_echo_plumbing(text: &str, nonce: &str) -> EchoStripOutcome {
 
     // Eco del lanzador multilínea sin ancla todavía (p. ej. Base64 largo): retener desde su inicio
     if let Some(head_idx) = find_multiline_echo_head(&compact, nonce) {
-        let orig_idx = byte_map[compact[..head_idx].chars().count()];
-        if text.len().saturating_sub(orig_idx) < MAX_MULTILINE_ECHO_HOLD_BYTES {
-            return EchoStripOutcome::HoldTail {
-                emit_now: text[..orig_idx].to_string(),
-                hold_tail: text[orig_idx..].to_string(),
-            };
+        if let Some(orig_idx) = compact_byte_to_orig_byte(&compact, &byte_map, head_idx) {
+            if text.len().saturating_sub(orig_idx) < MAX_MULTILINE_ECHO_HOLD_BYTES {
+                return EchoStripOutcome::HoldTail {
+                    emit_now: text[..orig_idx].to_string(),
+                    hold_tail: text[orig_idx..].to_string(),
+                };
+            }
         }
     }
     // Prefijo parcial de un lanzador multilínea al final del paquete (eco partido entre paquetes TCP)
@@ -818,28 +829,43 @@ fn strip_echo_plumbing(text: &str, nonce: &str) -> EchoStripOutcome {
             .rev()
             .find(|&k| compact.is_char_boundary(compact.len() - k) && head.starts_with(&compact[compact.len() - k..]))
         {
-            let orig_idx = byte_map[compact[..compact.len() - k].chars().count()];
-            return EchoStripOutcome::HoldTail {
-                emit_now: text[..orig_idx].to_string(),
-                hold_tail: text[orig_idx..].to_string(),
-            };
+            if let Some(orig_idx) = compact_byte_to_orig_byte(&compact, &byte_map, compact.len() - k) {
+                return EchoStripOutcome::HoldTail {
+                    emit_now: text[..orig_idx].to_string(),
+                    hold_tail: text[orig_idx..].to_string(),
+                };
+            }
         }
     }
 
     // Buscar prefijo parcial de `;__neko_rc=$?;printf` al final del paquete
     let max_k = (ECHO_ANCHOR.len() - 1).min(compact.len());
     for k in (2..=max_k).rev() {
-        let candidate = &compact[compact.len() - k..];
+        let start = compact.len() - k;
+        if !compact.is_char_boundary(start) {
+            continue;
+        }
+        let candidate = &compact[start..];
         if ECHO_ANCHOR.starts_with(candidate) {
-            let orig_idx = byte_map[compact.len() - k];
-            return EchoStripOutcome::HoldTail {
-                emit_now: text[..orig_idx].to_string(),
-                hold_tail: text[orig_idx..].to_string(),
-            };
+            if let Some(orig_idx) = compact_byte_to_orig_byte(&compact, &byte_map, start) {
+                return EchoStripOutcome::HoldTail {
+                    emit_now: text[..orig_idx].to_string(),
+                    hold_tail: text[orig_idx..].to_string(),
+                };
+            }
         }
     }
 
     EchoStripOutcome::NotPresent
+}
+
+/// Convierte un índice de byte en `compact` al índice de byte correspondiente en `text`.
+fn compact_byte_to_orig_byte(compact: &str, byte_map: &[usize], byte_idx: usize) -> Option<usize> {
+    if !compact.is_char_boundary(byte_idx) {
+        return None;
+    }
+    let char_idx = compact[..byte_idx].chars().count();
+    byte_map.get(char_idx).copied()
 }
 
 fn floor_char_boundary(s: &str, idx: usize) -> usize {
@@ -1118,6 +1144,46 @@ mod tests {
         );
         let hint_fish = p_fish.waiting_input_hint.expect("debe detectar error fish");
         assert!(hint_fish.to_lowercase().contains("fish"));
+    }
+
+    #[test]
+    fn strip_echo_soporta_utf8_multibyte_y_prefijo_parcial_sin_panic() {
+        let reg = PtyTapRegistry::new();
+        let nonce = "u81234567890";
+        reg.arm_sentinel("term-utf8", nonce);
+
+        // Caso exacto reportado: comando con tildes ('ó', 'ú') antes de ;__neko_rc=$?;printf
+        let cmd = r#"(getent hosts excalidraw.zenit.rocks || echo "DNS: sin resolución aún")"#;
+        let wrapped = wrap_command_with_sentinel(cmd, nonce);
+        let echo = wrapped.trim_start().trim_end_matches('\n');
+        let chunk = format!(
+            "root@vmi908184:~# {echo}\r\nDNS: sin resolución aún\r\n__NEKO_END_{nonce}:0__\r\nroot@vmi908184:~# "
+        );
+        let res = reg.process_chunk("term-utf8", &chunk);
+        assert!(res.visible_output.contains("DNS: sin resolución aún"));
+        assert!(!res.visible_output.contains("__neko_rc"));
+        let done = res.sentinel_completed.expect("debe resolver centinela con UTF-8 previo");
+        assert_eq!(done.exit_code, 0);
+
+        // Paquete partido justo en prefijo parcial tras UTF-8 multibyte (tildes, ñ, emoji)
+        let nonce2 = "u89999999999";
+        reg.arm_sentinel("term-utf8-split", nonce2);
+        let p1 = reg.process_chunk("term-utf8-split", "root@vps:~# echo ñandú 🚀;__ne");
+        assert_eq!(p1.visible_output, "root@vps:~# echo ñandú 🚀");
+        assert!(p1.sentinel_completed.is_none());
+
+        let p2 = reg.process_chunk(
+            "term-utf8-split",
+            &format!("ko_rc=$?;printf '\\n%s_%s:%d__\\n' '__NEKO_END' '{nonce2}' \"$__neko_rc\"\r\nñandú 🚀\r\n__NEKO_END_{nonce2}:0__\r\nroot@vps:~# "),
+        );
+        assert!(!p2.visible_output.contains("__neko_rc"));
+        assert_eq!(p2.sentinel_completed.expect("resuelto tras split UTF-8").exit_code, 0);
+
+        // Paquete terminado exactamente en carácter multibyte (sin prefijo parcial; no debe panickear)
+        let nonce3 = "u87777777777";
+        reg.arm_sentinel("term-utf8-end", nonce3);
+        let p3 = reg.process_chunk("term-utf8-end", "echo 🚀");
+        assert_eq!(p3.visible_output, "echo 🚀");
     }
 
     #[test]
