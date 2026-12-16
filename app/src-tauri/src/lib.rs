@@ -1061,7 +1061,25 @@ async fn start_ssh_session(
 
 pub(crate) fn emit_filtered_ssh_stdout(app: &AppHandle, terminal_id: &str, raw_output: String) {
     if let Some(pty_taps) = app.try_state::<ai::PtyTapRegistry>() {
-        let res = pty_taps.process_chunk(terminal_id, &raw_output);
+        let filtered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pty_taps.process_chunk(terminal_id, &raw_output)
+        }));
+        let res = match filtered {
+            Ok(r) => r,
+            Err(_) => {
+                eprintln!("[pty-reader] panic recuperado en process_chunk para {terminal_id}; emitiendo salida cruda");
+                if !raw_output.is_empty() {
+                    let _ = app.emit(
+                        "ssh-stdout",
+                        SshStdoutPayload {
+                            terminal_id: terminal_id.to_string(),
+                            data: raw_output,
+                        },
+                    );
+                }
+                return;
+            }
+        };
         if !res.visible_output.is_empty() {
             let _ = app.emit(
                 "ssh-stdout",

@@ -6,6 +6,14 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-16
+
+### Fixed
+
+- **Resiliencia UTF-8 y protección del hilo lector PTY (`fix-pty-tap-utf8-panic`):**
+  - Corregido el mapeo de offsets byte/char en `strip_echo_plumbing` (`ai/pty_tap.rs`) mediante `compact_byte_to_orig_byte` y validación `is_char_boundary`, evitando panics (`index out of bounds` / corte fuera de frontera UTF-8) al ejecutar comandos con tildes, `ñ` o emojis antes del marcador del centinela.
+  - Protegido `pty_taps.process_chunk` en `emit_filtered_ssh_stdout` (`lib.rs`) con `std::panic::catch_unwind` y fallback a emitir la salida cruda intacta, evitando que un fallo en el filtro mate silenciosamente el hilo lector SSH.
+
 ## [0.1.14] - 2026-12-12
 
 ### Added
