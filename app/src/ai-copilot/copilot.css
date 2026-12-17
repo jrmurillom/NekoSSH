@@ -459,6 +459,8 @@
 .copilot-code-block {
   margin-top: 6px;
   padding: 9px 10px;
+  max-height: 240px;
+  overflow-y: auto;
   border-radius: var(--border-radius-sm);
   background: #07040a;
   border: 1px solid rgba(var(--color-accent-primary-rgb), 0.18);

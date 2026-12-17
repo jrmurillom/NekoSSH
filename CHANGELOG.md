@@ -6,6 +6,23 @@ El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-16
+
+### Added
+
+- **Atajo rápido de `CHANGELOG.md` de sesión en `NekoAI` (`ai-session-changelog-shortcut`):**
+  - Nuevo botón chip **CHANGELOG** en `.copilot-dock-controls` de `"neko-ai"` (`ai-copilot.html`, `copilot-main.ts`, `copilot-state.ts`) habilitado cuando hay shell conectado y actividad en el feed o `PtyTap`, enviando el prompt estándar con la fecha local (`YYYY-MM-DD`).
+  - Estándar operativo en `HARNESS_CONSTITUTION` (`ai/prompt.rs`) para anexar entradas acumulativas `## [YYYY-MM-DD] <Título>` en `"$HOME/CHANGELOG.md"` (estructura adaptativa para incidentes/bugs o instalaciones/configuraciones, creación idempotente de `# CHANGELOG`, prioridad sobre fases pendientes y cero secretos), pasando siempre por `CommandRiskGuard`, tarjeta HITL editable y transporte multilínea seguro.
+  - Contención visual de `.copilot-code-block` (`max-height: 240px`, `overflow-y: auto` en `copilot.css`) para scripts multilínea extensos en tarjetas HITL.
+- **Descarga directa de sesión completa en Markdown (`ai-session-markdown-download`):**
+  - Nuevo botón `#btn-download-session` en `.copilot-window-actions` de `"neko-ai"` habilitado incluso con el shell desconectado si existe actividad en el feed, captura `PtyTap` o estado pendiente/error/rollback.
+  - Comando determinista `export_ai_session_markdown_cmd` (`ai/commands.rs`) sin llamadas al modelo IA, serializando metadatos, historial, estado HITL y captura `PtyTap` sanitizados con `SecretRedactor::redact` hacia un `.md` elegido mediante diálogo nativo `rfd::FileDialog::save_file()`.
+
+### Changed
+
+- **Sincronización SSOT y OpenSpec:**
+  - Archivados `ai-session-changelog-shortcut` y `ai-session-markdown-download`, actualizadas las especificaciones en `openspec/specs/` (`23/23` válidas) y documentación en `docs/design/ui-layout-contract.md` y `docs/project_scope.md`.
+
 ## [0.1.15] - 2026-12-16
 
 ### Fixed

@@ -169,4 +169,38 @@ La ventana principal `"main"` y la ventana independiente `"neko-ai"` SHALL propo
 - **WHEN** `Escucha` está en `ON` sobre el shell objetivo, el operador pega texto extenso en `#copilot-prompt-input`, o presiona `ArrowUp` / `ArrowDown` con el compositor vacío o navegando historial previo
 - **THEN** la micro-etiqueta del chip SHALL mostrar `Escucha ON · N líneas`, el `<textarea>` SHALL auto-ajustar su altura suavemente hasta `140px`, y las teclas `ArrowUp` / `ArrowDown` SHALL recuperar prompts previos enviados en la sesión conservando cualquier borrador en curso
 
+---
+
+### Requirement: Atajo Rápido de Registro en CHANGELOG.md de Sesión y Contención de Bloques
+La ventana `"neko-ai"` SHALL incluir un botón de acción rápida en `.copilot-dock-controls` para solicitar el registro acumulativo de la sesión en `"$HOME/CHANGELOG.md"` del servidor objetivo, respetando el estado de conectividad y contexto disponible, y SHALL acotar la altura visual de los bloques de código en `.copilot-code-block` mediante desplazamiento interno.
+
+#### Scenario: Habilitación y disparo del atajo con sesión conectada y contexto disponible
+- **WHEN** existe un shell objetivo conectado en `"neko-ai"`, no hay un turno ni centinela activo, y la sesión cuenta con al menos una entrada en el feed o líneas capturadas en `PtyTap`
+- **THEN** el botón rápido de changelog SHALL mostrarse habilitado y, al pulsarlo, SHALL enviar al arnés el prompt estandarizado con la fecha local (`YYYY-MM-DD`) para generar la propuesta `ProposeStep` de *append* hacia `"$HOME/CHANGELOG.md"`
+
+#### Scenario: Deshabilitación preventiva sin conexión o sin actividad que documentar
+- **WHEN** no hay shell conectado, existe un turno o centinela en curso, o la sesión carece por completo de mensajes en el feed y de líneas capturadas en `PtyTap`
+- **THEN** el botón rápido de changelog SHALL permanecer deshabilitado evitando turnos vacíos o incoherentes
+
+#### Scenario: Contención visual de comandos multilínea extensos en tarjetas HITL
+- **WHEN** la propuesta devuelta por el modelo contiene un bloque de código o script multilínea extenso dentro de `.copilot-code-block`
+- **THEN** el contenedor `.copilot-code-block` SHALL limitar su altura máxima mediante `max-height` con `overflow-y: auto` preservando visibles las acciones de la tarjeta (`Autorizar y Ejecutar`, `Editar`, `Insertar en terminal`, `Copiar`, `Omitir`) sin desbordar la vista lateral
+
+---
+
+### Requirement: Descarga Directa de Sesión Completa en Markdown (.md) desde Cabecera
+La ventana `"neko-ai"` SHALL incluir un botón rápido de descarga en `.copilot-window-actions` junto a **Limpiar conversación** (con icono Lucide `AppIcons.download`) para guardar localmente toda la sesión activa como archivo `.md` mediante diálogo nativo del sistema operativo, funcionando incluso cuando la sesión SSH esté desconectada o el proveedor IA no responda.
+
+#### Scenario: Habilitación con sesión desconectada si existe contenido rescatable
+- **WHEN** existe un shell seleccionado en `"neko-ai"` (conectado o desconectado) con al menos una entrada en el feed, líneas capturadas en `PtyTap` o estado pendiente/error/rollback en curso
+- **THEN** el botón de descarga de sesión SHALL mostrarse habilitado permitiendo respaldar el contexto completo en disco local
+
+#### Scenario: Deshabilitación sin shell o con sesión vacía
+- **WHEN** no hay ningún shell seleccionado o el shell actual no tiene entradas en el feed, ni líneas en `PtyTap`, ni tarjetas o errores pendientes
+- **THEN** el botón de descarga SHALL permanecer deshabilitado evitando exportaciones vacías
+
+#### Scenario: Cancelación limpia del diálogo nativo de guardado
+- **WHEN** el usuario pulsa el botón de descarga y cancela el diálogo nativo `"Guardar como..."`
+- **THEN** `"neko-ai"` SHALL mantener intacta la sesión y el feed sin registrar errores espurios en pantalla
+
 

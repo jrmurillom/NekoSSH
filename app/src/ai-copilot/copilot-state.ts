@@ -527,3 +527,55 @@ export function formatQuotedSelectionPrompt(selectionText: string): string {
   if (!snippet) return "";
   return `Explica qué ocurre en este fragmento de consola y dime cómo proceder:\n\`\`\`\n${snippet}\n\`\`\`\n`;
 }
+
+export interface SessionChangelogEligibility {
+  isConnected: boolean;
+  isBusyTurn: boolean;
+  hasAwaitingSentinel: boolean;
+  feedCount: number;
+  capturedLines: number;
+}
+
+/** Determina si el atajo rápido de registro en CHANGELOG.md puede dispararse en el shell activo. */
+export function canTriggerSessionChangelog(input: SessionChangelogEligibility): boolean {
+  if (!input.isConnected || input.isBusyTurn || input.hasAwaitingSentinel) {
+    return false;
+  }
+  return input.feedCount > 0 || input.capturedLines > 0;
+}
+
+/** Formatea una fecha local en `YYYY-MM-DD` sin depender de zona horaria UTC. */
+export function formatLocalIsoDate(date: Date): string {
+  const year = String(date.getFullYear());
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+export interface SessionExportEligibility {
+  hasTargetShell: boolean;
+  feedCount: number;
+  capturedLines: number;
+  hasSessionState: boolean;
+}
+
+/** Determina si la sesión actual tiene contenido rescatable para descargar en Markdown. */
+export function canExportSessionMarkdown(input: SessionExportEligibility): boolean {
+  if (!input.hasTargetShell) {
+    return false;
+  }
+  return input.feedCount > 0 || input.capturedLines > 0 || input.hasSessionState;
+}
+
+/** Construye el prompt estandarizado para anexar el resumen de la sesión en `$HOME/CHANGELOG.md`. */
+export function buildSessionChangelogPrompt(now: Date = new Date()): string {
+  const isoDate = formatLocalIsoDate(now);
+  return [
+    `Genera y agrega una entrada al changelog histórico acumulativo en "$HOME/CHANGELOG.md" con lo trabajado en esta sesión (creando el encabezado \`# CHANGELOG\` si el archivo aún no existe).`,
+    `Usa el encabezado exacto \`## [${isoDate}] <Título claro del trabajo>\` (sin horas minuto a minuto).`,
+    `Documenta únicamente hechos, rutas, paquetes, comandos y backups verificados en esta sesión (sin inventar datos ni incluir credenciales):`,
+    `- Si fue incidente/bug: Problema, Solución y pasos clave, Backups (si hubo) y Prevención.`,
+    `- Si fue instalación/configuración: Paquetes, Ubicaciones, Procesos/servicios, Comandos útiles (start, stop, validaciones) y Backups (si hubo).`,
+    `Entrega un único comando shell seguro en \`step\` para hacer append en "$HOME/CHANGELOG.md".`,
+  ].join("\n");
+}

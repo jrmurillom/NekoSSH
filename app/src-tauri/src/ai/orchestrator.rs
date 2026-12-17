@@ -589,4 +589,63 @@ mod tests {
             other => panic!("Esperaba GuidedExecution restaurado, llegó {:?}", other),
         }
     }
+
+    #[test]
+    fn propuesta_changelog_exige_hitl_y_usa_transporte_multilinea() {
+        let registry = HarnessRegistry::new();
+        let cancel_reg = AiTurnCancelRegistry::new();
+        let driver = FakeAiDriver::new();
+
+        let changelog_cmd = "[ -f \"$HOME/CHANGELOG.md\" ] || printf '# CHANGELOG\\n\\n' > \"$HOME/CHANGELOG.md\"\ncat << 'EOF' >> \"$HOME/CHANGELOG.md\"\n## [2026-12-16] Recuperación de workers Supervisor\n- **Problema:** Workers detenidos\n- **Solución:** Reinicio verificado\nEOF";
+
+        driver.push_response(Ok(AgentTurnOutcome {
+            response: AgentResponseKind::ProposeStep {
+                reasoning: "Propongo anexar el resumen de cierre en $HOME/CHANGELOG.md".to_string(),
+                purpose: Some("anexar resumen de sesión en $HOME/CHANGELOG.md".to_string()),
+                command: changelog_cmd.to_string(),
+                risk_level: RiskLevel::ReadOnly,
+                backup_strategy: Some("Append acumulativo preservando histórico previo".to_string()),
+                rollback_cmd: None,
+                audit_warning: None,
+                phase_tag: Some(ConversationalPhaseTag::Execution),
+            },
+            provider_conversation_id: Some("conv-changelog".to_string()),
+            raw_model_used: Some("fake-pro".to_string()),
+        }));
+
+        let prefs = AiPreferencesDto {
+            execution_mode: ExecutionMode::Flexible,
+            ..Default::default()
+        };
+        let res = HarnessOrchestrator::execute_turn(
+            "term-changelog",
+            "Genera el changelog de la sesión",
+            None,
+            &prefs,
+            &registry,
+            &cancel_reg,
+            &driver,
+            &|_| {},
+        )
+        .expect("changelog turn ok");
+
+        assert!(!res.auto_approved_read_only);
+        let sent_sys = &driver.recorded_requests()[0].system_prompt;
+        assert!(sent_sys.contains("ESTÁNDAR DE CHANGELOG DE SESIÓN"));
+
+        match res.outcome.response {
+            AgentResponseKind::ProposeStep {
+                command,
+                risk_level,
+                ..
+            } => {
+                assert_eq!(risk_level, RiskLevel::ConfigChange);
+                assert_eq!(
+                    crate::ai::multiline_transport::classify_transport(&command),
+                    crate::ai::multiline_transport::TransportKind::Multiline
+                );
+            }
+            other => panic!("Esperaba ProposeStep, llegó {:?}", other),
+        }
+    }
 }
