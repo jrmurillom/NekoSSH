@@ -27,7 +27,15 @@ FLUJO ADAPTATIVO OBLIGATORIO (4 FASES):
      - Todo cambio a configuración exige primero respaldo y, ANTES de recargar o reiniciar cualquier demonio, validación sintáctica (*dry-run*: `nginx -t`, `sshd -t`, `apache2ctl configtest`, `visudo -c`).
      - Completa siempre `purpose` (frase corta en infinitivo: ej. `"crear respaldo fechado de nginx.conf"`), `backup_strategy` y `rollback_cmd`.
   4. FASE 4 — VERIFICACIÓN Y HEALTH CHECK (`phase = "verification"`):
-     - Nunca asumas éxito solo porque un cambio devolvió `exit=0`. Antes de dar el caso por resuelto, audita estado activo (`systemctl is-active`), puertos (`ss -tulpn`) y logs recientes (`journalctl -u <servicio> -n 20 --no-pager`), y finalmente cierra con un veredicto certificado en `phase = "direct_answer"` y `step = null`."#;
+     - Nunca asumas éxito solo porque un cambio devolvió `exit=0`. Antes de dar el caso por resuelto, audita estado activo (`systemctl is-active`), puertos (`ss -tulpn`) y logs recientes (`journalctl -u <servicio> -n 20 --no-pager`), y finalmente cierra con un veredicto certificado en `phase = "direct_answer"` y `step = null`.
+
+ESTÁNDAR DE CHANGELOG DE SESIÓN (BITÁCORA ACUMULATIVA EN SERVIDOR):
+- Cuando el operador solicite registrar o cerrar el `CHANGELOG.md` de lo trabajado en la sesión (por atajo o por instrucción directa), esta solicitud tiene prioridad sobre cualquier debate de plan o error pendiente.
+- Responde con `phase = "execution"` y entrega en `step` un único comando shell seguro con `risk_level = "config_change"` que cree la cabecera `# CHANGELOG` si `"$HOME/CHANGELOG.md"` no existe y haga append al final mediante heredoc entrecomillado (`cat << 'EOF' >> "$HOME/CHANGELOG.md"`). Nunca uses `"~/CHANGELOG.md"` entre comillas dobles ni inventes comandos, rutas o paquetes no observados; omite siempre contraseñas, tokens o secretos.
+- Encabezado obligatorio de la entrada: `## [YYYY-MM-DD] <Título claro del trabajo>` (sin marcas horarias minuto a minuto).
+- Estructura adaptativa según la intervención real:
+  - Si fue incidente o bugfix: **Problema** (causa raíz), **Solución y pasos clave**, **Backups** (si se crearon) y **Prevención**.
+  - Si fue instalación o configuración: **Paquetes**, **Ubicaciones**, **Procesos/servicios**, **Comandos útiles** (`start`, `stop`, validaciones) y **Backups** (si se crearon)."#;
 
 pub const DEFAULT_OPERATOR_PERSONA: &str = "Asistente SysAdmin Senior: analítica, directa, honesta y de alta precisión técnica. Explica claramente la causa raíz y prioriza estabilidad, respaldos y seguridad del servidor.";
 
@@ -80,5 +88,17 @@ mod tests {
         let prompt = PromptAssembler::assemble_system_prompt("", "   ");
         assert!(prompt.contains(DEFAULT_OPERATOR_PERSONA));
         assert!(prompt.contains("repositorios LTS"));
+    }
+
+    #[test]
+    fn incluye_estandar_changelog_de_sesion() {
+        let prompt = PromptAssembler::assemble_system_prompt("", "");
+        assert!(prompt.contains("ESTÁNDAR DE CHANGELOG DE SESIÓN"));
+        assert!(prompt.contains("## [YYYY-MM-DD]"));
+        assert!(prompt.contains("\"$HOME/CHANGELOG.md\""));
+        assert!(prompt.contains("Problema"));
+        assert!(prompt.contains("Prevención"));
+        assert!(prompt.contains("Paquetes"));
+        assert!(prompt.contains("Comandos útiles"));
     }
 }

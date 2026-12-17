@@ -718,6 +718,278 @@ pub async fn clear_ai_conversation_cmd(
     }))
 }
 
+fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+}
+
+/// Genera un nombre de archivo `.md` seguro para diálogo nativo a partir del perfil y fecha local.
+pub fn build_session_export_filename(profile_name: &str, local_date: Option<&str>) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in profile_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            slug.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let clean_slug = slug.trim_matches('-');
+    let base = if clean_slug.is_empty() {
+        "nekossh"
+    } else {
+        clean_slug
+    };
+    match local_date.map(str::trim).filter(|d| is_valid_iso_date(d)) {
+        Some(date) => format!("{}-sesion-{}.md", base, date),
+        None => format!("{}-sesion.md", base),
+    }
+}
+
+fn format_harness_phase_summary(phase: &HarnessPhase) -> String {
+    match phase {
+        HarnessPhase::Idle => "Reposo (Idle)".to_string(),
+        HarnessPhase::Reconnaissance { objective } => {
+            format!("Reconocimiento — {}", objective.trim())
+        }
+        HarnessPhase::PlanAndDebate { objective, plan } => {
+            format!("Propuesta / Debate ({} pasos) — {}", plan.len(), objective.trim())
+        }
+        HarnessPhase::GuidedExecution {
+            objective,
+            tasks,
+            current_step_index,
+        } => format!(
+            "Ejecución guiada ({}/{}) — {}",
+            current_step_index + 1,
+            tasks.len(),
+            objective.trim()
+        ),
+        HarnessPhase::HaltedOnError {
+            objective,
+            step_index,
+            failed_command,
+            exit_code,
+            ..
+        } => format!(
+            "Detenido por error en paso {} (`{}` exit={}) — {}",
+            step_index + 1,
+            failed_command.trim(),
+            exit_code,
+            objective.trim()
+        ),
+        HarnessPhase::PausedOnDisconnect { previous_phase } => {
+            format!("Pausado por desconexión ({})", format_harness_phase_summary(previous_phase))
+        }
+        HarnessPhase::Completed {
+            objective,
+            completed_tasks_count,
+        } => format!(
+            "Completado ({} tareas) — {}",
+            completed_tasks_count,
+            objective.trim()
+        ),
+    }
+}
+
+/// Serializa determinísticamente el estado de la sesión NekoAI a Markdown limpio y redactado.
+pub fn format_session_export_markdown(
+    session_id: &str,
+    shell_info: Option<&ActiveShellInfoDto>,
+    phase: &HarnessPhase,
+    feed: &[AiFeedEntryDto],
+    ui_state: &AiUiSessionStateDto,
+    pty_snapshot: Option<&str>,
+    local_date: Option<&str>,
+) -> Result<String, String> {
+    let trimmed_pty = pty_snapshot.map(str::trim).filter(|s| !s.is_empty());
+    let has_ui_state = ui_state.pending_action.is_some()
+        || ui_state.last_failed.is_some()
+        || ui_state.last_rollback.is_some();
+
+    if feed.is_empty() && !has_ui_state && trimmed_pty.is_none() {
+        return Err("No hay actividad ni contexto capturado para exportar en esta sesión.".to_string());
+    }
+
+    let mut out = String::with_capacity(4096);
+    let profile = shell_info
+        .map(|s| s.profile_name.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Sesión SSH");
+    out.push_str(&format!("# Sesión NekoAI — {}\n\n", profile));
+    out.push_str("## Metadatos de sesión\n\n");
+    out.push_str(&format!("- **Session ID:** `{}`\n", session_id));
+    if let Some(sh) = shell_info {
+        out.push_str(&format!("- **Perfil:** {}\n", sh.profile_name));
+        out.push_str(&format!("- **Shell:** {}\n", sh.label));
+        out.push_str(&format!(
+            "- **Estado SSH:** {}\n",
+            if sh.is_connected { "Conectado" } else { "Desconectado" }
+        ));
+        if let Some(cwd) = sh.current_cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(&format!("- **Directorio actual (OSC 7):** `{}`\n", cwd));
+        }
+    }
+    if let Some(date) = local_date.map(str::trim).filter(|d| is_valid_iso_date(d)) {
+        out.push_str(&format!("- **Fecha de exportación:** {}\n", date));
+    }
+    out.push_str(&format!("- **Fase del arnés:** {}\n\n", format_harness_phase_summary(phase)));
+
+    if has_ui_state {
+        out.push_str("## Estado operativo pendiente / último incidente\n\n");
+        if let Some(pending) = &ui_state.pending_action {
+            out.push_str(&format!(
+                "### Acción pendiente de autorización (`{}`)\n",
+                pending.risk_level
+            ));
+            out.push_str(&format!("- **Propósito:** {}\n", pending.purpose));
+            out.push_str(&format!("```bash\n{}\n```\n", pending.draft_command));
+            if let Some(bk) = pending.backup_strategy.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("- **Respaldo previsto:** {}\n", bk));
+            }
+            if let Some(rb) = pending.rollback_cmd.as_deref().filter(|s| !s.trim().is_empty()) {
+                out.push_str(&format!("- **Rollback preparado:** `{}`\n", rb));
+            }
+            out.push('\n');
+        }
+        if let Some(failed) = &ui_state.last_failed {
+            out.push_str(&format!(
+                "### Último comando fallido (`exit={}`)\n",
+                failed.exit_code
+            ));
+            out.push_str(&format!("- **Comando:** `{}`\n", failed.command));
+            if !failed.output.trim().is_empty() {
+                out.push_str(&format!("```text\n{}\n```\n", failed.output.trim()));
+            }
+            out.push('\n');
+        }
+        if let Some(rb) = &ui_state.last_rollback {
+            out.push_str("### Último rollback disponible\n");
+            out.push_str(&format!("- **Etiqueta:** {}\n", rb.label));
+            out.push_str(&format!("- **Origen:** `{}`\n", rb.source_command));
+            out.push_str(&format!("- **Comando rollback:** `{}`\n\n", rb.rollback_cmd));
+        }
+    }
+
+    if !feed.is_empty() {
+        out.push_str("## Historial de conversación y ejecución\n\n");
+        for entry in feed {
+            let phase_suffix = entry
+                .phase_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" · {}", s))
+                .unwrap_or_default();
+
+            match entry.kind.as_str() {
+                "console" => {
+                    let exit_tag = entry
+                        .exit_code
+                        .map(|c| format!(" (`exit={}`)", c))
+                        .unwrap_or_default();
+                    out.push_str(&format!("### {}{}\n\n", entry.title, exit_tag));
+                    if !entry.body.trim().is_empty() {
+                        out.push_str(&format!("Comando: `{}`\n\n", entry.body.trim()));
+                    }
+                    if let Some(code) = entry.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push_str(&format!("```text\n{}\n```\n\n", code));
+                    }
+                }
+                _ => {
+                    out.push_str(&format!("### {}{}\n\n", entry.title, phase_suffix));
+                    if !entry.body.trim().is_empty() {
+                        out.push_str(&format!("{}\n\n", entry.body.trim()));
+                    }
+                    if let Some(code) = entry.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push_str(&format!("```text\n{}\n```\n\n", code));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(pty) = trimmed_pty {
+        out.push_str("## Contexto capturado en terminal (PtyTap)\n\n");
+        out.push_str(&format!("```text\n{}\n```\n", pty));
+    }
+
+    Ok(SecretRedactor::redact(&out))
+}
+
+pub fn write_session_export_to_path(path: &std::path::Path, markdown: &str) -> Result<(), String> {
+    std::fs::write(path, markdown.as_bytes())
+        .map_err(|e| format!("No se pudo guardar el archivo '{}': {}", path.display(), e))
+}
+
+#[tauri::command]
+pub async fn export_ai_session_markdown_cmd(
+    app: AppHandle,
+    session_id: String,
+    local_date: Option<String>,
+    harness: State<'_, HarnessRegistry>,
+    pty_taps: State<'_, PtyTapRegistry>,
+    catalog: State<'_, ActiveShellsCatalog>,
+    ai_feeds: State<'_, AiUiFeedRegistry>,
+) -> Result<Option<String>, String> {
+    let snap = catalog.get_snapshot(&pty_taps);
+    let shell_info = snap
+        .shells
+        .iter()
+        .find(|s| s.terminal_id == session_id)
+        .cloned();
+    let phase = harness.with_or_create(&session_id, ExecutionMode::Strict, |fsm| fsm.phase().clone());
+    let feed = ai_feeds.get(&session_id);
+    let ui_state = ai_feeds.get_session_state(&session_id);
+
+    let max_lines = crate::get_db_conn(&app)
+        .and_then(|conn| get_ai_preferences(&conn))
+        .map(|p| p.context_max_lines)
+        .unwrap_or(DEFAULT_CONTEXT_MAX_LINES);
+    let pty_snapshot = pty_taps.get_context_snapshot(&session_id, max_lines);
+
+    let markdown = format_session_export_markdown(
+        &session_id,
+        shell_info.as_ref(),
+        &phase,
+        &feed,
+        &ui_state,
+        Some(&pty_snapshot),
+        local_date.as_deref(),
+    )?;
+
+    let default_name = build_session_export_filename(
+        shell_info
+            .as_ref()
+            .map(|s| s.profile_name.as_str())
+            .unwrap_or("nekossh"),
+        local_date.as_deref(),
+    );
+
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .add_filter("Markdown", &["md"])
+            .set_file_name(&default_name)
+            .save_file()
+    })
+    .await
+    .map_err(|e| format!("Error al abrir el diálogo de guardado: {}", e))?;
+
+    let Some(target_path) = picked else {
+        return Ok(None);
+    };
+
+    write_session_export_to_path(&target_path, &markdown)?;
+    Ok(Some(target_path.to_string_lossy().into_owned()))
+}
+
 #[tauri::command]
 pub async fn get_pty_context_snapshot_cmd(
     app: AppHandle,
@@ -1492,5 +1764,121 @@ mod tests {
         assert_eq!(pulled.terminal_id, "term-ux");
         assert!(pulled.selection_text.contains("error en puerto 443"));
         assert!(sel_queue.take_pending().is_none());
+    }
+
+    #[test]
+    fn build_session_export_filename_sanea_caracteres_y_anexa_fecha() {
+        assert_eq!(
+            build_session_export_filename("Prod / App 01", Some("2026-12-16")),
+            "Prod-App-01-sesion-2026-12-16.md"
+        );
+        assert_eq!(
+            build_session_export_filename("   ", None),
+            "nekossh-sesion.md"
+        );
+        assert_eq!(
+            build_session_export_filename("db@main:22", Some("2026-12-16;rm")),
+            "db-main-22-sesion.md"
+        );
+    }
+
+    #[test]
+    fn format_session_export_markdown_serializa_todo_y_redacta_secretos() {
+        let shell = ActiveShellInfoDto {
+            terminal_id: "term-exp".to_string(),
+            context_id: "ctx-1".to_string(),
+            profile_name: "Prod API".to_string(),
+            label: "Principal".to_string(),
+            is_connected: false,
+            is_listening: true,
+            captured_lines: 2,
+            current_cwd: Some("/opt/api".to_string()),
+        };
+        let feed = vec![
+            AiFeedEntryDto {
+                kind: "user".to_string(),
+                title: "Operador".to_string(),
+                body: "Revisa DB_PASSWORD=super_secret_99 y Bearer tok_abc123456".to_string(),
+                code: None,
+                exit_code: None,
+                expanded: None,
+                phase_label: None,
+            },
+            AiFeedEntryDto {
+                kind: "console".to_string(),
+                title: "Salida capturada".to_string(),
+                body: "systemctl status api".to_string(),
+                code: Some("Active: failed".to_string()),
+                exit_code: Some(3),
+                expanded: Some(true),
+                phase_label: None,
+            },
+        ];
+        let ui_state = AiUiSessionStateDto {
+            pending_action: Some(AiPendingActionDto {
+                purpose: "reiniciar api".to_string(),
+                original_command: "systemctl restart api".to_string(),
+                draft_command: "systemctl restart api".to_string(),
+                is_editing: false,
+                risk_level: "service_impact".to_string(),
+                audit_warning: None,
+                backup_strategy: Some("snapshot".to_string()),
+                rollback_cmd: Some("systemctl stop api".to_string()),
+            }),
+            last_failed: Some(AiFailedContextDto {
+                command: "systemctl status api".to_string(),
+                exit_code: 3,
+                output: "error".to_string(),
+            }),
+            last_rollback: None,
+        };
+        let phase = HarnessPhase::Reconnaissance {
+            objective: "Diagnosticar API".to_string(),
+        };
+
+        let md = format_session_export_markdown(
+            "term-exp",
+            Some(&shell),
+            &phase,
+            &feed,
+            &ui_state,
+            Some("-----BEGIN RSA PRIVATE KEY-----\nABC\n-----END RSA PRIVATE KEY-----\nlinea pty"),
+            Some("2026-12-16"),
+        )
+        .expect("debe formatear markdown");
+
+        assert!(md.contains("Prod API"));
+        assert!(md.contains("Desconectado"));
+        assert!(md.contains("/opt/api"));
+        assert!(md.contains("2026-12-16"));
+        assert!(md.contains("systemctl status api"));
+        assert!(md.contains("exit=3"));
+        assert!(md.contains("Active: failed"));
+        assert!(md.contains("systemctl restart api"));
+        assert!(md.contains("linea pty"));
+        assert!(!md.contains("super_secret_99"));
+        assert!(!md.contains("tok_abc123456"));
+        assert!(!md.contains("BEGIN RSA PRIVATE KEY"));
+        assert!(md.contains("[REDACTED_PRIVATE_KEY]"));
+
+        let empty_err = format_session_export_markdown(
+            "term-empty",
+            None,
+            &HarnessPhase::Idle,
+            &[],
+            &AiUiSessionStateDto::default(),
+            None,
+            None,
+        );
+        assert!(empty_err.is_err());
+    }
+
+    #[test]
+    fn write_session_export_to_path_escribe_utf8_en_disco() {
+        let path = std::env::temp_dir().join(format!("nekossh-export-{}.md", Uuid::new_v4()));
+        write_session_export_to_path(&path, "# Sesión NekoAI\nContenido válido").expect("write ok");
+        let content = std::fs::read_to_string(&path).expect("read ok");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(content, "# Sesión NekoAI\nContenido válido");
     }
 }

@@ -189,3 +189,29 @@ El backend del arnés SHALL rastrear metadatos ambientales no sensibles por sesi
 - **WHEN** se invoca `insert_ai_command_to_pty_cmd` con un comando válido
 - **THEN** el backend SHALL eliminar retornos de carro o saltos de línea finales, rechazar entradas vacías y escribir el texto exacto sobre `write_ssh_raw` sin armar centinela POSIX ni alterar el estado de la FSM
 
+---
+
+### Requirement: Estándar de CHANGELOG.md Acumulativo de Sesión en PromptAssembler
+La constitución operativa del arnés (`PromptAssembler` / `HARNESS_CONSTITUTION`) SHALL definir el formato estándar de bitácora histórica de sesión para solicitudes de `CHANGELOG.md`, asegurando trazabilidad de alto nivel acumulativa en `"$HOME/CHANGELOG.md"` sin marcas horarias minuto a minuto ni exposición de secretos, con prioridad limpia sobre fases pendientes de plan o error.
+
+#### Scenario: Estructura adaptativa según tipo de intervención y creación idempotente
+- **WHEN** el operador solicita registrar el changelog de la sesión (mediante el atajo rápido o por instrucción directa) tras resolver un incidente/bug o realizar una instalación/configuración
+- **THEN** el arnés SHALL instruir al proveedor a responder mediante `ProposeStep` con un comando que cree `# CHANGELOG` si `"$HOME/CHANGELOG.md"` no existe y agregue al final (`>> "$HOME/CHANGELOG.md"`) una entrada encabezada por `## [YYYY-MM-DD] <Título>` con secciones útiles verificadas en la sesión (Problema, Solución, Pasos clave, Prevención y Backups para bugs; o Paquetes, Ubicaciones, Procesos, Comandos útiles `start`/`stop`/validaciones y Backups para instalaciones), sin inventar datos ni incluir credenciales
+
+#### Scenario: Cierre limpio incluso desde fases PlanAndDebate o HaltedOnError
+- **WHEN** la sesión se encuentra en `PlanAndDebate` o `HaltedOnError` y el operador solicita generar el `CHANGELOG.md` de lo trabajado
+- **THEN** el modelo SHALL priorizar la redacción de la propuesta `ProposeStep` hacia `"$HOME/CHANGELOG.md"` sometiéndola obligatoriamente a auditoría de riesgo (`ConfigChange`) y autorización HITL humana antes de ejecutar en el servidor
+
+---
+
+### Requirement: Exportación Determinista y Sanitizada de Sesión IA en Markdown
+El backend del arnés SHALL proveer un comando IPC (`export_ai_session_markdown_cmd`) y un formateador puro que serialicen de forma determinista y sin invocar al proveedor IA los metadatos de sesión, el estado pendiente/error/rollback (`AiUiSessionStateDto`), el historial completo de `AiUiFeedRegistry` y la captura vigente de `PtyTapRegistry`, sanitizando todo el contenido mediante `SecretRedactor::redact` antes de abrir el selector nativo `rfd::FileDialog` y escribir el archivo `.md`.
+
+#### Scenario: Serialización completa sin llamar al proveedor IA y con redacción de secretos
+- **WHEN** se formatea la exportación de una sesión que contiene mensajes, salidas de consola con `exit_code`, un fallo/rollback pendiente, captura `PtyTap` y credenciales o tokens sensibles (`PASSWORD=...`, `Bearer ...`, llaves PEM)
+- **THEN** el Markdown resultante SHALL incluir todas las secciones en orden legible sin invocar ningún driver LLM y SHALL reemplazar todo secreto detectado mediante `SecretRedactor::redact`
+
+#### Scenario: Nombre sugerido seguro y escritura atómica tras confirmación en diálogo nativo
+- **WHEN** se invoca `export_ai_session_markdown_cmd` para un perfil cuyo nombre contiene espacios o caracteres especiales (`Prod / App 01`) junto con fecha local `YYYY-MM-DD`
+- **THEN** el diálogo nativo SHALL sugerir un nombre sanitizado (`Prod-App-01-sesion-YYYY-MM-DD.md`) con filtro `.md`, retornar `Ok(None)` si se cancela, y escribir el archivo UTF-8 retornando `Ok(Some(ruta))` si el usuario confirma
+

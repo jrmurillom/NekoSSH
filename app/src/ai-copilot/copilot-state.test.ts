@@ -3,12 +3,16 @@ import {
   activeFourPhaseStage,
   buildCommandQuestionText,
   buildEmptyHeroState,
+  buildSessionChangelogPrompt,
+  canExportSessionMarkdown,
+  canTriggerSessionChangelog,
   classifyTransportForBadge,
   MULTILINE_BYTES_THRESHOLD,
   createEmptySessionUiState,
   escapeHtmlText,
   extractReadableStreamPreview,
   formatListenChipLabel,
+  formatLocalIsoDate,
   formatPlanSummaryMarkdown,
   formatQuotedSelectionPrompt,
   formatRiskLabel,
@@ -302,5 +306,129 @@ describe("copilot-state: tarjetas explicativas, etapas y utilidades", () => {
     const quoted = formatQuotedSelectionPrompt("  nginx: [emerg] bind() failed \n");
     expect(quoted).toContain("```\nnginx: [emerg] bind() failed\n```");
     expect(quoted).toContain("Explica");
+  });
+});
+
+describe("copilot-state: atajo de CHANGELOG de sesión", () => {
+  it("canTriggerSessionChangelog exige shell conectado, sin bloqueos y con evidencia en feed o PtyTap", () => {
+    expect(
+      canTriggerSessionChangelog({
+        isConnected: false,
+        isBusyTurn: false,
+        hasAwaitingSentinel: false,
+        feedCount: 3,
+        capturedLines: 10,
+      }),
+    ).toBe(false);
+
+    expect(
+      canTriggerSessionChangelog({
+        isConnected: true,
+        isBusyTurn: true,
+        hasAwaitingSentinel: false,
+        feedCount: 3,
+        capturedLines: 0,
+      }),
+    ).toBe(false);
+
+    expect(
+      canTriggerSessionChangelog({
+        isConnected: true,
+        isBusyTurn: false,
+        hasAwaitingSentinel: true,
+        feedCount: 3,
+        capturedLines: 0,
+      }),
+    ).toBe(false);
+
+    expect(
+      canTriggerSessionChangelog({
+        isConnected: true,
+        isBusyTurn: false,
+        hasAwaitingSentinel: false,
+        feedCount: 0,
+        capturedLines: 0,
+      }),
+    ).toBe(false);
+
+    expect(
+      canTriggerSessionChangelog({
+        isConnected: true,
+        isBusyTurn: false,
+        hasAwaitingSentinel: false,
+        feedCount: 1,
+        capturedLines: 0,
+      }),
+    ).toBe(true);
+
+    expect(
+      canTriggerSessionChangelog({
+        isConnected: true,
+        isBusyTurn: false,
+        hasAwaitingSentinel: false,
+        feedCount: 0,
+        capturedLines: 15,
+      }),
+    ).toBe(true);
+  });
+
+  it("buildSessionChangelogPrompt usa fecha YYYY-MM-DD, ruta $HOME/CHANGELOG.md y evita marcas horarias", () => {
+    const prompt = buildSessionChangelogPrompt(new Date(2026, 11, 16, 17, 5, 0));
+    expect(prompt).toContain("[2026-12-16]");
+    expect(prompt).toContain("\"$HOME/CHANGELOG.md\"");
+    expect(prompt).toContain("sin horas");
+  });
+});
+
+describe("copilot-state: exportación directa de sesión en Markdown", () => {
+  it("canExportSessionMarkdown permite descargar incluso desconectado si existe contenido rescatable", () => {
+    expect(
+      canExportSessionMarkdown({
+        hasTargetShell: false,
+        feedCount: 5,
+        capturedLines: 10,
+        hasSessionState: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      canExportSessionMarkdown({
+        hasTargetShell: true,
+        feedCount: 0,
+        capturedLines: 0,
+        hasSessionState: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      canExportSessionMarkdown({
+        hasTargetShell: true,
+        feedCount: 1,
+        capturedLines: 0,
+        hasSessionState: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      canExportSessionMarkdown({
+        hasTargetShell: true,
+        feedCount: 0,
+        capturedLines: 4,
+        hasSessionState: false,
+      }),
+    ).toBe(true);
+
+    expect(
+      canExportSessionMarkdown({
+        hasTargetShell: true,
+        feedCount: 0,
+        capturedLines: 0,
+        hasSessionState: true,
+      }),
+    ).toBe(true);
+  });
+
+  it("formatLocalIsoDate devuelve YYYY-MM-DD local", () => {
+    expect(formatLocalIsoDate(new Date(2026, 0, 5, 23, 55, 0))).toBe("2026-01-05");
   });
 });

@@ -31,6 +31,14 @@
           <div class="copilot-window-actions">
             <button
               type="button"
+              id="btn-download-session"
+              class="copilot-icon-btn"
+              title="Descargar sesión completa como Markdown (.md)"
+              aria-label="Descargar sesión completa como Markdown"
+              disabled
+            ></button>
+            <button
+              type="button"
               id="btn-clear-chat"
               class="copilot-icon-btn"
               title="Limpiar conversación de este shell"
@@ -105,6 +113,18 @@
                 >
                   <span id="mode-icon"></span>
                   <span id="mode-label">Estricto</span>
+                </button>
+
+                <button
+                  type="button"
+                  id="btn-changelog-shortcut"
+                  class="copilot-chip-btn"
+                  title="Generar y anexar resumen de sesión en $HOME/CHANGELOG.md"
+                  aria-label="Registrar CHANGELOG de sesión"
+                  disabled
+                >
+                  <span id="changelog-icon"></span>
+                  <span>CHANGELOG</span>
                 </button>
 
                 <div class="copilot-model-wrap">

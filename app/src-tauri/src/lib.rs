@@ -1785,7 +1785,8 @@ pub fn run() {
             ai::commands::append_ai_feed_cmd,
             ai::commands::get_ai_session_ui_state_cmd,
             ai::commands::save_ai_session_ui_state_cmd,
-            ai::commands::clear_ai_conversation_cmd
+            ai::commands::clear_ai_conversation_cmd,
+            ai::commands::export_ai_session_markdown_cmd
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

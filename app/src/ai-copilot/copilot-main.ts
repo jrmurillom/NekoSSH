@@ -7,11 +7,15 @@ import { renderSafeMarkdown } from "./markdown-lite";
 import {
   buildCommandQuestionText,
   buildEmptyHeroState,
+  buildSessionChangelogPrompt,
+  canExportSessionMarkdown,
+  canTriggerSessionChangelog,
   classifyTransportForBadge,
   createEmptySessionUiState,
   escapeHtmlText,
   extractReadableStreamPreview,
   formatListenChipLabel,
+  formatLocalIsoDate,
   formatPlanSummaryMarkdown,
   formatQuotedSelectionPrompt,
   formatRiskLabel,
@@ -195,6 +199,7 @@ function syncSessionUiToBackend(terminalId: string) {
 const shellSelect = document.getElementById("copilot-shell-select") as HTMLSelectElement;
 const modelSelect = document.getElementById("copilot-model-select") as HTMLSelectElement;
 const btnPinShell = document.getElementById("btn-pin-shell") as HTMLButtonElement;
+const btnDownloadSession = document.getElementById("btn-download-session") as HTMLButtonElement;
 const btnClearChat = document.getElementById("btn-clear-chat") as HTMLButtonElement;
 const btnAlwaysOnTop = document.getElementById("btn-always-on-top") as HTMLButtonElement;
 const btnToggleSettings = document.getElementById("btn-toggle-settings") as HTMLButtonElement;
@@ -202,6 +207,7 @@ const btnToggleListen = document.getElementById("btn-toggle-listen") as HTMLButt
 const listenLabel = document.getElementById("listen-label") as HTMLSpanElement;
 const btnToggleMode = document.getElementById("btn-toggle-mode") as HTMLButtonElement;
 const modeLabel = document.getElementById("mode-label") as HTMLSpanElement;
+const btnChangelogShortcut = document.getElementById("btn-changelog-shortcut") as HTMLButtonElement;
 const btnRefreshModels = document.getElementById("btn-refresh-models") as HTMLButtonElement;
 const feedEl = document.getElementById("copilot-feed") as HTMLElement;
 const thinkingBox = document.getElementById("copilot-thinking") as HTMLElement;
@@ -251,6 +257,34 @@ function getSessionFeed(sid: string): FeedEntry[] {
   return list;
 }
 
+let isExportingSession = false;
+
+function syncHeaderActionStates() {
+  const target = getActiveTargetShell();
+  const feedCount = target ? getSessionFeed(target.terminal_id).length : 0;
+  const sess = target ? getOrCreateSessionUiState(sessionUiByTerminal, target.terminal_id) : null;
+  const hasSessionState = Boolean(
+    sess && (sess.pendingAction || sess.lastFailedContext || sess.lastRollback),
+  );
+
+  btnChangelogShortcut.disabled = !canTriggerSessionChangelog({
+    isConnected: Boolean(target?.is_connected),
+    isBusyTurn,
+    hasAwaitingSentinel: Boolean(awaitingSentinel),
+    feedCount,
+    capturedLines: target?.captured_lines ?? 0,
+  });
+
+  btnDownloadSession.disabled =
+    isExportingSession ||
+    !canExportSessionMarkdown({
+      hasTargetShell: Boolean(target),
+      feedCount,
+      capturedLines: target?.captured_lines ?? 0,
+      hasSessionState,
+    });
+}
+
 function pushFeed(sid: string, entry: FeedEntry) {
   getSessionFeed(sid).push(entry);
   const dto: AiFeedEntryDto = {
@@ -263,6 +297,7 @@ function pushFeed(sid: string, entry: FeedEntry) {
     phase_label: entry.phaseLabel ?? null,
   };
   void invoke("append_ai_feed_cmd", { sessionId: sid, entry: dto }).catch(() => {});
+  syncHeaderActionStates();
   renderFeed();
 }
 
@@ -283,7 +318,11 @@ function initStaticIcons() {
   const resetIcon = document.getElementById("reset-settings-icon");
   if (resetIcon) resetIcon.replaceChildren(icon(AppIcons.rotateCcw, { size: 14 }));
 
+  const changelogIcon = document.getElementById("changelog-icon");
+  if (changelogIcon) changelogIcon.replaceChildren(icon(AppIcons.fileText, { size: 12 }));
+
   setButtonIcon(btnPinShell, AppIcons.pin, { size: 13 });
+  setButtonIcon(btnDownloadSession, AppIcons.download, { size: 14 });
   setButtonIcon(btnClearChat, AppIcons.trash2, { size: 14 });
   setButtonIcon(btnAlwaysOnTop, AppIcons.pin, { size: 14 });
   setButtonIcon(btnToggleSettings, AppIcons.settings, { size: 14 });
@@ -350,6 +389,7 @@ function renderToolbar() {
   const canSubmit = Boolean(target && target.is_connected && !isBusyTurn && !awaitingSentinel);
   promptInput.disabled = !canSubmit;
   btnSendPrompt.disabled = !canSubmit;
+  syncHeaderActionStates();
 }
 
 function scheduleLiveRiskAudit(
@@ -1327,6 +1367,36 @@ btnPinShell.addEventListener("click", () => {
   }
 });
 
+btnDownloadSession.addEventListener("click", async () => {
+  const target = getActiveTargetShell();
+  if (!target || isExportingSession) return;
+  isExportingSession = true;
+  syncHeaderActionStates();
+  try {
+    const savedPath = await invoke<string | null>("export_ai_session_markdown_cmd", {
+      sessionId: target.terminal_id,
+      localDate: formatLocalIsoDate(new Date()),
+    });
+    if (savedPath) {
+      setButtonIcon(btnDownloadSession, AppIcons.check, { size: 14 });
+      btnDownloadSession.title = `Guardado en: ${savedPath}`;
+      setTimeout(() => {
+        setButtonIcon(btnDownloadSession, AppIcons.download, { size: 14 });
+        btnDownloadSession.title = "Descargar sesión completa como Markdown (.md)";
+      }, 1500);
+    }
+  } catch (err) {
+    pushFeed(target.terminal_id, {
+      kind: "error",
+      title: "No se pudo exportar la sesión",
+      body: String(err),
+    });
+  } finally {
+    isExportingSession = false;
+    syncHeaderActionStates();
+  }
+});
+
 btnClearChat.addEventListener("click", () => {
   void clearCurrentConversation();
 });
@@ -1390,6 +1460,31 @@ btnCancelTurn.addEventListener("click", async () => {
   const target = getActiveTargetShell();
   if (!target) return;
   await invoke("cancel_ai_turn_cmd", { sessionId: target.terminal_id }).catch(() => {});
+});
+
+btnChangelogShortcut.addEventListener("click", () => {
+  const target = getActiveTargetShell();
+  if (!target) return;
+  const feedCount = getSessionFeed(target.terminal_id).length;
+  if (
+    !canTriggerSessionChangelog({
+      isConnected: target.is_connected,
+      isBusyTurn,
+      hasAwaitingSentinel: Boolean(awaitingSentinel),
+      feedCount,
+      capturedLines: target.captured_lines ?? 0,
+    })
+  ) {
+    return;
+  }
+  const prompt = buildSessionChangelogPrompt(new Date());
+  autoStepsUsed = 0;
+  pushFeed(target.terminal_id, {
+    kind: "user",
+    title: "Operador",
+    body: "Registrar resumen de la sesión en \"$HOME/CHANGELOG.md\"",
+  });
+  void runAgentTurn(prompt);
 });
 
 function autoResizePromptInput() {
